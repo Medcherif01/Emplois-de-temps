@@ -27,6 +27,7 @@ import {
   Download,
   FileSpreadsheet,
   FileText,
+  FlaskConical,
   Globe,
   History,
   Layers,
@@ -99,6 +100,17 @@ import { TeachersWorkloadDirectoryModal } from './components/TeachersWorkloadDir
 import { GlobalSearchOmnibar } from './components/GlobalSearchOmnibar';
 import { TeacherDetailEditModal } from './components/TeacherDetailEditModal';
 import { TimetableDiagnosticModal } from './components/TimetableDiagnosticModal';
+import { ExcelTimetableImportModal } from './components/ExcelTimetableImportModal';
+import { FacilitySchedulesModal } from './components/FacilitySchedulesModal';
+import { downloadCurrentTimetableAsXlsx } from './utils/excelTimetableIO';
+import {
+  FacilityKind,
+  FacilitySessionEntry,
+  generateLibrarySchedule,
+  generatePrintableFacilityHtml,
+  generateScienceLabSchedule,
+  printHtmlDocumentViaIframe,
+} from './utils/facilityTimetables';
 import {
   autoResolveConflictsInSchedule,
   CATEGORY_SHORT_LABELS,
@@ -420,6 +432,11 @@ export default function App() {
   const [showTeacherDetailModal, setShowTeacherDetailModal] = useState(false);
   const [activeDetailTeacherId, setActiveDetailTeacherId] = useState<string | null>(null);
   const [showDiagnosticModal, setShowDiagnosticModal] = useState(false);
+  const [showExcelImportModal, setShowExcelImportModal] = useState(false);
+  const [showFacilityModal, setShowFacilityModal] = useState(false);
+  const [facilityModalInitialTab, setFacilityModalInitialTab] = useState<
+    'science_lab' | 'library' | 'audit'
+  >('science_lab');
   const [exportDropdownOpen, setExportDropdownOpen] = useState(false);
   const [printDropdownOpen, setPrintDropdownOpen] = useState(false);
 
@@ -428,6 +445,9 @@ export default function App() {
     classId: string;
     day: DayOfWeek;
     period: number;
+    targetDay: DayOfWeek;
+    targetPeriod: number;
+    keepOriginalOnMove: boolean;
     subject: string;
     teacher: string;
     assistantTeacher: string;
@@ -532,7 +552,12 @@ export default function App() {
             loaded.push({ ...data, id: docSnap.id });
           });
           const byId = new Map(loaded.map((c) => [c.id, c]));
-          const merged = DEFAULT_CLASSES.map((def) => byId.get(def.id) || def);
+          const defaultIds = new Set(DEFAULT_CLASSES.map((def) => def.id));
+          const extraLoaded = loaded.filter((c) => !defaultIds.has(c.id));
+          const merged = [
+            ...DEFAULT_CLASSES.map((def) => byId.get(def.id) || def),
+            ...extraLoaded,
+          ];
           setClasses(merged);
           setIsSyncedWithCloud(true);
         }
@@ -553,7 +578,12 @@ export default function App() {
             loaded.push({ ...data, id: docSnap.id });
           });
           const byId = new Map(loaded.map((t) => [t.id, t]));
-          const merged = DEFAULT_TEACHERS.map((def) => byId.get(def.id) || def);
+          const defaultTIds = new Set(DEFAULT_TEACHERS.map((def) => def.id));
+          const extraTeachers = loaded.filter((t) => !defaultTIds.has(t.id));
+          const merged = [
+            ...DEFAULT_TEACHERS.map((def) => byId.get(def.id) || def),
+            ...extraTeachers,
+          ];
           setTeachers(normalizeIndividualTeachersList(merged, classes));
         }
       },
@@ -1392,6 +1422,9 @@ export default function App() {
       classId: targetCls.id,
       day,
       period,
+      targetDay: day,
+      targetPeriod: period,
+      keepOriginalOnMove: false,
       subject: slotToUse?.subject || '',
       teacher: slotToUse?.teacher || '',
       assistantTeacher:
@@ -1408,11 +1441,13 @@ export default function App() {
     if (!editingCell) return;
     const targetCls =
       classes.find((c) => c.id === editingCell.classId) || selectedClass;
-    const key = `${editingCell.day}_${editingCell.period}`;
+    const origKey = `${editingCell.day}_${editingCell.period}`;
+    const destKey = `${editingCell.targetDay}_${editingCell.targetPeriod}`;
+    const isMoved = origKey !== destKey;
     const newSlots = { ...targetCls.slots };
 
     if (!editingCell.subject.trim() || !editingCell.teacher.trim()) {
-      delete newSlots[key];
+      delete newSlots[origKey];
     } else {
       const updatedSlot: LessonSlot = {
         subject: editingCell.subject.trim(),
@@ -1430,13 +1465,26 @@ export default function App() {
       if (editingCell.jointWithClassName.trim()) {
         updatedSlot.jointWithClasses = [editingCell.jointWithClassName.trim()];
       }
-      newSlots[key] = updatedSlot;
+      if (isMoved && !editingCell.keepOriginalOnMove) {
+        delete newSlots[origKey];
+      }
+      newSlots[destKey] = updatedSlot;
     }
 
     const updatedClass: SchoolClass = {
       ...targetCls,
       slots: newSlots,
     };
+
+    const modifiedKeys = isMoved ? [origKey, destKey] : [origKey];
+
+    // Auto-register any newly typed teacher name into the teachers directory
+    const nextClassesForTeacherSync = classes.map((c) =>
+      c.id === targetCls.id ? updatedClass : c
+    );
+    setTeachers((prev) =>
+      normalizeIndividualTeachersList(prev, nextClassesForTeacherSync)
+    );
 
     // If jointWithClassName is specified, mirror the joint session into the partner class
     if (
@@ -1452,7 +1500,7 @@ export default function App() {
       if (partnerCls && partnerCls.id !== targetCls.id) {
         const partnerSlots = {
           ...partnerCls.slots,
-          [key]: {
+          [destKey]: {
             subject: editingCell.subject.trim(),
             teacher: editingCell.teacher.trim(),
             room: editingCell.room.trim() || targetCls.room,
@@ -1466,19 +1514,19 @@ export default function App() {
         });
         recordHistoryAndSetClasses(nextAll);
       } else {
-        await saveClassToStore(updatedClass, [key]);
+        await saveClassToStore(updatedClass, modifiedKeys);
       }
     } else {
-      await saveClassToStore(updatedClass, [key]);
+      await saveClassToStore(updatedClass, modifiedKeys);
     }
 
     setEditingCell(null);
     appendAuditLog(
       `Modification manuelle (${targetCls.name})`,
-      `${key} : ${editingCell.subject} (${editingCell.teacher})`
+      `${isMoved ? `${origKey} → ${destKey}` : origKey} : ${editingCell.subject} (${editingCell.teacher})`
     );
     await triggerRealtimeNotification(
-      `Modification : ${targetCls.name} (${editingCell.day} P${editingCell.period})`,
+      `Modification : ${targetCls.name} (${editingCell.targetDay} P${editingCell.targetPeriod})`,
       editingCell.subject.trim()
         ? `Cours "${editingCell.subject}" attribué à ${editingCell.teacher} en ${targetCls.name}.`
         : `Créneau ${editingCell.day} P${editingCell.period} libéré en ${targetCls.name}.`,
@@ -3648,6 +3696,141 @@ export default function App() {
     setCsvImportText('');
   };
 
+  // Apply Full Excel (.xlsx / .xls / .csv) Import
+  const handleApplyExcelImport = async (params: {
+    nextClasses: SchoolClass[];
+    updatedClassNames: string[];
+    createdClassNames: string[];
+    importedSlotCount: number;
+    mode: 'update_classes' | 'merge_slots' | 'replace_all';
+    fileName: string;
+  }) => {
+    recordHistoryAndSetClasses(params.nextClasses);
+    setTeachers((prev) =>
+      normalizeIndividualTeachersList(prev, params.nextClasses)
+    );
+
+    if (
+      params.nextClasses.length > 0 &&
+      !params.nextClasses.some((c) => c.id === selectedClassId)
+    ) {
+      setSelectedClassId(params.nextClasses[0].id);
+    }
+
+    if (user) {
+      try {
+        const batch = writeBatch(db);
+        const affectedNames = new Set(
+          [...params.updatedClassNames, ...params.createdClassNames].map((n) =>
+            n.toLowerCase()
+          )
+        );
+        for (const cls of params.nextClasses) {
+          if (!affectedNames.has(cls.name.toLowerCase())) continue;
+          const safeId = cls.id.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128);
+          if (!safeId) continue;
+          const ref = doc(db, 'classes', safeId);
+          batch.set(ref, {
+            name: cls.name.slice(0, 100),
+            section: cls.section,
+            room: cls.room.slice(0, 100),
+            visibility: 'school',
+            slots: cls.slots,
+            updatedBy: user.uid,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
+        setIsSyncedWithCloud(true);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, 'excel_import_batch');
+      }
+    }
+
+    appendAuditLog(
+      `Import Excel (${params.fileName})`,
+      `${params.importedSlotCount} séance(s) importée(s) · ${params.updatedClassNames.length} classe(s) mise(s) à jour · ${params.createdClassNames.length} nouvelle(s) classe(s).`
+    );
+    await triggerRealtimeNotification(
+      'Emplois du temps importés depuis Excel',
+      `${params.importedSlotCount} séances chargées (${params.updatedClassNames.length} classes mises à jour, ${params.createdClassNames.length} créées). Toutes les grilles sont prêtes à être modifiées.`,
+      'schedule_updated',
+      'all'
+    );
+  };
+
+  // Sync Library / Science Lab edited entries back to main class timetables
+  const handleSyncFacilityEntriesToClasses = async (
+    facility: FacilityKind,
+    entries: FacilitySessionEntry[]
+  ) => {
+    const entriesByClass = new Map<string, FacilitySessionEntry[]>();
+    for (const e of entries) {
+      if (!entriesByClass.has(e.classId)) entriesByClass.set(e.classId, []);
+      entriesByClass.get(e.classId)!.push(e);
+    }
+
+    let updatedCount = 0;
+    const nextClasses = classes.map((cls) => {
+      const clsEntries = entriesByClass.get(cls.id);
+      if (!clsEntries || clsEntries.length === 0) return cls;
+      const nextSlots = { ...cls.slots };
+      for (const entry of clsEntries) {
+        const key = `${entry.day}_${entry.period}`;
+        const existing = nextSlots[key];
+        nextSlots[key] = {
+          ...(existing || {}),
+          subject: existing?.subject || entry.subject,
+          teacher: existing?.teacher || entry.teacher,
+          room:
+            entry.labRoomLabel ||
+            (facility === 'library' ? 'Bibliothèque' : 'Laboratoire Sciences'),
+        };
+        updatedCount++;
+      }
+      return { ...cls, slots: nextSlots };
+    });
+
+    recordHistoryAndSetClasses(nextClasses);
+    appendAuditLog(
+      `Synchronisation ${facility === 'library' ? 'Bibliothèque' : 'Laboratoire Sciences'}`,
+      `${updatedCount} créneau(x) synchronisé(s) avec les emplois du temps des classes.`
+    );
+    await triggerRealtimeNotification(
+      `${facility === 'library' ? 'Bibliothèque' : 'Laboratoire Sciences'} synchronisé`,
+      `${updatedCount} créneau(x) ont été appliqués aux emplois des classes (annulable via Précédent).`,
+      'schedule_updated',
+      'all'
+    );
+  };
+
+  // Quick print Library or Science Lab (or Both) in A4 Landscape PDF
+  const handleQuickPrintFacility = (
+    mode: 'library' | 'science_lab' | 'both'
+  ) => {
+    const labRes = generateScienceLabSchedule(classes);
+    const libRes = generateLibrarySchedule(classes);
+    const html = generatePrintableFacilityHtml({
+      mode,
+      libraryEntries: libRes.entries,
+      scienceLabEntries: labRes.entries,
+      schoolYear,
+      autoPrint: false,
+    });
+    printHtmlDocumentViaIframe(html);
+    appendAuditLog(
+      `Impression ${
+        mode === 'library'
+          ? 'Bibliothèque'
+          : mode === 'science_lab'
+          ? 'Laboratoire Sciences'
+          : 'Pack Bibliothèque + Labo Sciences'
+      }`,
+      `Emploi A4 Paysage imprimé (Filles : Dim–Mar · Garçons : Mer–Jeu).`
+    );
+  };
+
   // Export Handlers
   const handleDownloadLandscapeHtml = (
     mode: 'single_class' | 'single_teacher' | 'all_classes'
@@ -4075,6 +4258,31 @@ export default function App() {
                   </span>
                 )}
 
+                {/* Excel Import Button */}
+                <button
+                  type="button"
+                  onClick={() => setShowExcelImportModal(true)}
+                  className="px-3 py-1.5 text-xs font-bold text-emerald-900 dark:text-emerald-200 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/60 border border-emerald-300 dark:border-emerald-700 rounded-lg flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  title="Importer un emploi du temps Excel (.xlsx / .xls / .csv : Classe, Jours, Periode, Matiere, Enseignant)"
+                >
+                  <Upload className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
+                  <span>Importer Excel</span>
+                </button>
+
+                {/* Bibliothèque & Labo Sciences Studio Button */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFacilityModalInitialTab('science_lab');
+                    setShowFacilityModal(true);
+                  }}
+                  className="px-3 py-1.5 text-xs font-bold text-indigo-900 dark:text-indigo-200 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 border border-indigo-300 dark:border-indigo-700 rounded-lg flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  title="Gérer & Imprimer l'emploi de la Bibliothèque et du Laboratoire Sciences (G7/PEI2→G12/DP2 · Garçons Mer–Jeu / Filles Dim–Mar)"
+                >
+                  <FlaskConical className="w-3.5 h-3.5 text-indigo-700 dark:text-indigo-400" />
+                  <span>Biblio & Labo Sciences</span>
+                </button>
+
                 {/* Excel Export Menu */}
                 <div className="relative">
                   <button
@@ -4091,9 +4299,21 @@ export default function App() {
 
                   {exportDropdownOpen && (
                     <div
-                      className="absolute right-0 top-full mt-1 w-56 rounded-xl shadow-xl border bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 py-1.5 z-50"
+                      className="absolute right-0 top-full mt-1 w-64 rounded-xl shadow-xl border bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 py-1.5 z-50"
                       onMouseLeave={() => setExportDropdownOpen(false)}
                     >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          downloadCurrentTimetableAsXlsx(classes, schoolYear);
+                          setExportDropdownOpen(false);
+                        }}
+                        className="w-full text-left px-3.5 py-2 text-xs font-bold hover:bg-emerald-50 dark:hover:bg-slate-800 text-emerald-800 dark:text-emerald-300 border-b border-slate-100 dark:border-slate-800 flex items-center gap-2 cursor-pointer"
+                      >
+                        <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
+                        <span>Emplois Actuels (.XLSX · 5 col.)</span>
+                      </button>
+
                       <button
                         type="button"
                         onClick={() => {
@@ -4149,7 +4369,7 @@ export default function App() {
 
                   {printDropdownOpen && (
                     <div
-                      className="absolute right-0 top-full mt-1 w-56 rounded-xl shadow-xl border bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 py-1.5 z-50"
+                      className="absolute right-0 top-full mt-1 w-64 rounded-xl shadow-xl border bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 py-1.5 z-50"
                       onMouseLeave={() => setPrintDropdownOpen(false)}
                     >
                       <button
@@ -4186,6 +4406,42 @@ export default function App() {
                       >
                         <Printer className="w-3.5 h-3.5 text-teal-600" />
                         <span>Imprimer Grille Complète aSc</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleQuickPrintFacility('library');
+                          setPrintDropdownOpen(false);
+                        }}
+                        className="w-full text-left px-3.5 py-2 text-xs font-bold hover:bg-pink-50 dark:hover:bg-slate-800 text-pink-800 dark:text-pink-300 border-t border-slate-100 dark:border-slate-800 flex items-center gap-2 cursor-pointer"
+                      >
+                        <BookOpen className="w-3.5 h-3.5 text-pink-600" />
+                        <span>Imprimer Emploi Bibliothèque</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleQuickPrintFacility('science_lab');
+                          setPrintDropdownOpen(false);
+                        }}
+                        className="w-full text-left px-3.5 py-2 text-xs font-bold hover:bg-indigo-50 dark:hover:bg-slate-800 text-indigo-800 dark:text-indigo-300 flex items-center gap-2 cursor-pointer"
+                      >
+                        <FlaskConical className="w-3.5 h-3.5 text-indigo-600" />
+                        <span>Imprimer Laboratoire Sciences</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleQuickPrintFacility('both');
+                          setPrintDropdownOpen(false);
+                        }}
+                        className="w-full text-left px-3.5 py-2 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 flex items-center gap-2 cursor-pointer"
+                      >
+                        <Printer className="w-3.5 h-3.5 text-slate-600" />
+                        <span>Imprimer Pack Biblio + Labo (2 Pages)</span>
                       </button>
                     </div>
                   )}
@@ -5684,7 +5940,60 @@ export default function App() {
             MODULE 4: GESTION DES SALLES, LABORATOIRES, MATIÈRES & GROUPES (Points 3, 9, 10)
            =================================================================== */}
         {activeTab === 'resources' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start no-print">
+          <div className="space-y-5 no-print">
+            {/* Dedicated Bibliothèque & Laboratoire Sciences Planning Banner */}
+            <div
+              className={`border rounded-xl p-4 flex flex-wrap items-center justify-between gap-4 ${
+                darkMode
+                  ? 'bg-slate-900 border-indigo-800/70'
+                  : 'bg-indigo-50/60 border-indigo-200'
+              }`}
+            >
+              <div>
+                <h2 className="text-sm font-extrabold text-indigo-950 dark:text-indigo-200 flex items-center gap-2">
+                  <FlaskConical className="w-4 h-4 text-indigo-600" />
+                  <span>Emplois Spécialisés : Bibliothèque & Laboratoire de Sciences</span>
+                </h2>
+                <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
+                  <strong>Laboratoire Sciences</strong> : Grade 7 (PEI2) → Grade 12 (DP2), max 1 séance/semaine de Biologie, Chimie et Physique ·{' '}
+                  <strong>Section Garçons</strong> : Mercredi & Jeudi · <strong>Section Filles</strong> : Dimanche, Lundi, Mardi.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFacilityModalInitialTab('science_lab');
+                    setShowFacilityModal(true);
+                  }}
+                  className="px-3.5 py-2 text-xs font-bold text-white bg-indigo-700 hover:bg-indigo-800 rounded-lg flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FlaskConical className="w-3.5 h-3.5" />
+                  <span>Ouvrir Labo Sciences</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFacilityModalInitialTab('library');
+                    setShowFacilityModal(true);
+                  }}
+                  className="px-3.5 py-2 text-xs font-bold text-white bg-pink-700 hover:bg-pink-800 rounded-lg flex items-center gap-1.5 cursor-pointer"
+                >
+                  <BookOpen className="w-3.5 h-3.5" />
+                  <span>Ouvrir Bibliothèque</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleQuickPrintFacility('both')}
+                  className="px-3.5 py-2 text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-lg flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Imprimer Biblio + Labo (PDF)</span>
+                </button>
+              </div>
+            </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             {/* Rooms & Labs Management */}
             <div
               className={`lg:col-span-6 border rounded-lg p-5 space-y-4 ${
@@ -5846,6 +6155,7 @@ export default function App() {
               </div>
             </div>
           </div>
+          </div>
         )}
 
         {/* ===================================================================
@@ -6006,6 +6316,41 @@ export default function App() {
                   </button>
 
                   <button
+                    onClick={() => handleQuickPrintFacility('science_lab')}
+                    className="px-3.5 py-2.5 text-xs font-bold text-white bg-indigo-700 hover:bg-indigo-800 rounded-lg flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <FlaskConical className="w-4 h-4" />
+                    <span>Imprimer Laboratoire Sciences (PDF)</span>
+                  </button>
+
+                  <button
+                    onClick={() => handleQuickPrintFacility('library')}
+                    className="px-3.5 py-2.5 text-xs font-bold text-white bg-pink-700 hover:bg-pink-800 rounded-lg flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <BookOpen className="w-4 h-4" />
+                    <span>Imprimer Bibliothèque (PDF)</span>
+                  </button>
+
+                  <button
+                    onClick={() => {
+                      setFacilityModalInitialTab('science_lab');
+                      setShowFacilityModal(true);
+                    }}
+                    className="px-3.5 py-2.5 text-xs font-bold text-indigo-900 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded-lg flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Sliders className="w-4 h-4 text-indigo-700" />
+                    <span>Studio Éditable Biblio & Labo</span>
+                  </button>
+
+                  <button
+                    onClick={() => downloadCurrentTimetableAsXlsx(classes, schoolYear)}
+                    className="px-3.5 py-2.5 text-xs font-bold text-emerald-900 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-4 h-4 text-emerald-700" />
+                    <span>Exporter Excel (.XLSX · 5 col.)</span>
+                  </button>
+
+                  <button
                     onClick={() =>
                       handleDownloadFile(
                         generateExcelCsvExport(classes),
@@ -6077,15 +6422,29 @@ export default function App() {
                     : 'bg-white border-slate-200'
                 }`}
               >
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <div>
                     <h2 className="text-base font-bold">
-                      Importation & Validation Intelligente Excel / CSV
+                      Importation & Validation Intelligente Excel (.XLSX / .XLS / .CSV)
                     </h2>
                     <p className="text-xs text-slate-500 mt-0.5">
-                      Détection automatique des colonnes, doublons, matières sans enseignant et aperçu avant enregistrement.
+                      Format : Classe, Jours, Periode, Matiere, Enseignant — Édition en direct, création automatique des classes/profs et modification complète.
                     </p>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowExcelImportModal(true)}
+                    className="px-3 py-2 text-xs font-extrabold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg flex items-center gap-1.5 shrink-0 cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>Importer Fichier Excel (.xlsx)</span>
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] text-slate-500">
+                    Ou collez directement vos lignes CSV / Excel ci-dessous :
+                  </span>
                   <button
                     type="button"
                     onClick={() => {
@@ -6190,6 +6549,71 @@ export default function App() {
             </div>
 
             <form onSubmit={handleSaveSlotEdit} className="space-y-3">
+              {/* Flexible Day / Period Selector (allows moving or copying any slot directly) */}
+              <div className="grid grid-cols-2 gap-2.5 bg-slate-50 p-2.5 rounded-lg border border-slate-200">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    Jour du créneau
+                  </label>
+                  <select
+                    value={editingCell.targetDay}
+                    onChange={(e) =>
+                      setEditingCell({
+                        ...editingCell,
+                        targetDay: e.target.value as DayOfWeek,
+                      })
+                    }
+                    className="w-full px-2 py-1.5 text-xs font-semibold border border-slate-300 rounded-md bg-white"
+                  >
+                    {DAYS_OF_WEEK.map((d) => (
+                      <option key={d} value={d}>
+                        {d}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    Période
+                  </label>
+                  <select
+                    value={editingCell.targetPeriod}
+                    onChange={(e) =>
+                      setEditingCell({
+                        ...editingCell,
+                        targetPeriod: Number(e.target.value),
+                      })
+                    }
+                    className="w-full px-2 py-1.5 text-xs font-mono font-bold border border-slate-300 rounded-md bg-white"
+                  >
+                    {[1, 2, 3, 4, 5, 6, 7, 8].map((p) => (
+                      <option key={p} value={p}>
+                        Période {p}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {(editingCell.targetDay !== editingCell.day ||
+                  editingCell.targetPeriod !== editingCell.period) && (
+                  <label className="col-span-2 flex items-center gap-1.5 text-[11px] font-semibold text-sky-800 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={editingCell.keepOriginalOnMove}
+                      onChange={(e) =>
+                        setEditingCell({
+                          ...editingCell,
+                          keepOriginalOnMove: e.target.checked,
+                        })
+                      }
+                      className="accent-sky-600"
+                    />
+                    <span>
+                      Dupliquer (conserver aussi l’original le {editingCell.day} P{editingCell.period})
+                    </span>
+                  </label>
+                )}
+              </div>
+
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Matière principale
@@ -6200,7 +6624,7 @@ export default function App() {
                   onChange={(e) =>
                     setEditingCell({ ...editingCell, subject: e.target.value })
                   }
-                  placeholder="Ex: Maths, English, Français, Sciences..."
+                  placeholder="Ex: Maths, English, Français, Sciences, Library..."
                   className="w-full px-3 py-2 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-sky-600"
                 />
               </div>
@@ -6248,9 +6672,34 @@ export default function App() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Salle ou Laboratoire affecté
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-semibold text-slate-700">
+                    Salle ou Laboratoire affecté
+                  </label>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditingCell({ ...editingCell, room: 'Bibliothèque' })
+                      }
+                      className="px-1.5 py-0.5 text-[10px] font-bold bg-pink-50 text-pink-800 border border-pink-200 rounded hover:bg-pink-100 cursor-pointer"
+                    >
+                      Bibliothèque
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditingCell({
+                          ...editingCell,
+                          room: 'Laboratoire Sciences',
+                        })
+                      }
+                      className="px-1.5 py-0.5 text-[10px] font-bold bg-indigo-50 text-indigo-800 border border-indigo-200 rounded hover:bg-indigo-100 cursor-pointer"
+                    >
+                      Labo Sciences
+                    </button>
+                  </div>
+                </div>
                 <input
                   type="text"
                   list="alkawthar-rooms-list"
@@ -6264,6 +6713,11 @@ export default function App() {
                   {rooms.map((r) => (
                     <option key={r.id} value={r.name} />
                   ))}
+                  <option value="Bibliothèque" />
+                  <option value="Laboratoire Sciences" />
+                  <option value="Labo Biologie" />
+                  <option value="Labo Chimie" />
+                  <option value="Labo Physique" />
                 </datalist>
               </div>
 
@@ -6547,6 +7001,33 @@ export default function App() {
           classes.length > 0 &&
           classes.every((c) => (lockedSlotsByClass[c.id] || []).length >= 25)
         }
+        darkMode={darkMode}
+      />
+
+      {/* =====================================================================
+          MODAL: IMPORT EXCEL (.XLSX / .XLS / .CSV) DES EMPLOIS DU TEMPS
+         ===================================================================== */}
+      <ExcelTimetableImportModal
+        isOpen={showExcelImportModal}
+        onClose={() => setShowExcelImportModal(false)}
+        classes={classes}
+        teachers={teachers}
+        schoolYear={schoolYear}
+        onApplyImport={handleApplyExcelImport}
+        darkMode={darkMode}
+      />
+
+      {/* =====================================================================
+          MODAL: STUDIO BIBLIOTHÈQUE & LABORATOIRE DE SCIENCES (IMPRESSION PDF)
+         ===================================================================== */}
+      <FacilitySchedulesModal
+        isOpen={showFacilityModal}
+        onClose={() => setShowFacilityModal(false)}
+        initialTab={facilityModalInitialTab}
+        classes={classes}
+        teachers={teachers}
+        schoolYear={schoolYear}
+        onSyncFacilityEntriesToClasses={handleSyncFacilityEntriesToClasses}
         darkMode={darkMode}
       />
 
