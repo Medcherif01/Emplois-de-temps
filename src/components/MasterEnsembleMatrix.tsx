@@ -2,24 +2,27 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowDownToLine,
   ArrowLeftRight,
   ArrowRight,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Edit3,
   Eye,
   FileSpreadsheet,
   Filter,
   GitMerge,
+  GripVertical,
   Inbox,
   Layers,
   Lock,
   Maximize2,
   Minimize2,
-  PanelRightClose,
-  PanelRightOpen,
+  PanelBottomClose,
+  PanelBottomOpen,
   Plus,
   Printer,
   Search,
@@ -31,7 +34,11 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { DAYS_OF_WEEK } from '../data/alkawtharDefaults';
+import {
+  DAYS_OF_WEEK,
+  splitSlotTeachers,
+  teacherMatchesSlot,
+} from '../data/alkawtharDefaults';
 import {
   DayOfWeek,
   IntercalatedSessionInfo,
@@ -60,6 +67,58 @@ import {
   SwitchCandidateAssessment,
 } from '../utils/timetableAnalytics';
 
+function parseClockWindowMinutes(windowStr: string): [number, number] | null {
+  const m = windowStr.match(/(\d{1,2}):(\d{2})\s*[–\-]\s*(\d{1,2}):(\d{2})/);
+  if (!m) return null;
+  const start = Number(m[1]) * 60 + Number(m[2]);
+  const end = Number(m[3]) * 60 + Number(m[4]);
+  return [start, end];
+}
+
+function clockWindowsOverlap(a: [number, number] | null, b: [number, number] | null): boolean {
+  if (!a || !b) return false;
+  return a[0] < b[1] && b[0] < a[1];
+}
+
+function getMaxPeriodsForSection(section: SectionType): number {
+  if (section === 'KG') return 6;
+  if (section === 'KG3_GS') return 7;
+  return 8;
+}
+
+interface PendingConflictDrop {
+  mode: 'grid_switch' | 'side_card_place';
+  classId: string;
+  className: string;
+  fromSlotKey?: string;
+  cardId?: string;
+  targetSlotKey: string;
+  subject: string;
+  teacher: string;
+  displacedSlot?: LessonSlot;
+  reasons: string[];
+}
+
+interface InspectedLessonInfo {
+  subject: string;
+  subSubject?: string;
+  teacher: string;
+  subTeacher?: string;
+  assistantTeacher?: string;
+  className: string;
+  departmentLabel: string;
+  day?: DayOfWeek;
+  period?: number;
+  clockTime?: string;
+  room?: string;
+  source: 'grid' | 'waiting';
+  conflictTitles?: string[];
+  statusHint?: {
+    tone: 'ok' | 'warn' | 'error';
+    text: string;
+  };
+}
+
 interface MasterEnsembleMatrixProps {
   classes: SchoolClass[];
   teachers: TeacherProfile[];
@@ -81,7 +140,8 @@ interface MasterEnsembleMatrixProps {
     cardId: string,
     targetClassId: string,
     targetSlotKey: string,
-    allowSwapToTray?: boolean
+    allowSwapToTray?: boolean,
+    forceIgnoreConflict?: boolean
   ) => void;
   onRemoveUnplacedCard: (cardId: string) => void;
   onAutoPlaceSideTrayCards: () => void;
@@ -110,7 +170,12 @@ interface MasterEnsembleMatrixProps {
   } | null;
   selectedCategory: SchoolCategory;
   onSelectCategory: (cat: SchoolCategory) => void;
-  onSwitchSlots: (classId: string, fromKey: string, toKey: string) => void;
+  onSwitchSlots: (
+    classId: string,
+    fromKey: string,
+    toKey: string,
+    forceIgnoreConflict?: boolean
+  ) => void;
   onEditCell: (
     classId: string,
     day: DayOfWeek,
@@ -226,26 +291,41 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
     useState<Exclude<SchoolCategory, 'ALL'>>('Primaire_British_Garcons');
   const [editClassRoomVal, setEditClassRoomVal] = useState('');
 
-  // Selected card from the side tray ("Matières à Côté") waiting to be clicked into the matrix
+  // Selected card from the bottom waiting list ("Liste d'attente") waiting to be placed into the matrix
   const [selectedSideCardId, setSelectedSideCardId] = useState<string | null>(
     null
   );
 
-  // Drag & Drop state
+  // Drag & Drop state (live visual feedback + conflict guard)
   const [draggedItem, setDraggedItem] = useState<
     | { type: 'side_card'; cardId: string; classId: string }
     | { type: 'grid_cell'; classId: string; slotKey: string }
     | null
   >(null);
+  const [dragOverTarget, setDragOverTarget] = useState<{
+    classId: string;
+    slotKey: string;
+  } | null>(null);
+  const [isDraggingOverWaitingDock, setIsDraggingOverWaitingDock] =
+    useState<boolean>(false);
+
+  // Pending conflict confirmation modal (only allows drop on conflict if user explicitly insists)
+  const [pendingConflictDrop, setPendingConflictDrop] =
+    useState<PendingConflictDrop | null>(null);
+
+  // Live bottom-left inspector (shows hovered/selected/dragged lesson details like aSc TimeTables)
+  const [inspectedLesson, setInspectedLesson] =
+    useState<InspectedLessonInfo | null>(null);
 
   // Panels visibility (collapsed by default so Vue d'Ensemble is immediately clear and visible)
   const [showAiGeneratorPanel, setShowAiGeneratorPanel] = useState<boolean>(false);
   const [showFreezeSelector, setShowFreezeSelector] = useState<boolean>(false);
   const [showSideTray, setShowSideTray] = useState<boolean>(true);
+  const [showAddToWaitingForm, setShowAddToWaitingForm] = useState<boolean>(false);
   const [sideTrayFilterClassId, setSideTrayFilterClassId] =
     useState<string>('ALL');
 
-  // Quick Add to Side Tray form state
+  // Quick Add to Waiting List form state
   const [newTrayClassId, setNewTrayClassId] = useState<string>(
     classes[0]?.id || ''
   );
@@ -321,20 +401,28 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
     return map;
   }, [intercalatedSessions]);
 
+  // Active grid source is either currently dragged grid cell OR clicked selectedSource
+  const effectiveGridSource = useMemo(() => {
+    if (draggedItem?.type === 'grid_cell') {
+      return { classId: draggedItem.classId, slotKey: draggedItem.slotKey };
+    }
+    return selectedSource;
+  }, [draggedItem, selectedSource]);
+
   const activeSourceClass = useMemo(
     () =>
-      selectedSource
-        ? classes.find((c) => c.id === selectedSource.classId) || null
+      effectiveGridSource
+        ? classes.find((c) => c.id === effectiveGridSource.classId) || null
         : null,
-    [classes, selectedSource]
+    [classes, effectiveGridSource]
   );
 
   const activeSourceSlot = useMemo(
     () =>
-      activeSourceClass && selectedSource
-        ? activeSourceClass.slots[selectedSource.slotKey]
+      activeSourceClass && effectiveGridSource
+        ? activeSourceClass.slots[effectiveGridSource.slotKey]
         : undefined,
-    [activeSourceClass, selectedSource]
+    [activeSourceClass, effectiveGridSource]
   );
 
   const activeSourceConflicts = useMemo(() => {
@@ -351,87 +439,262 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
     [unplacedLessons, selectedSideCardId]
   );
 
-  // Evaluate logical slot placement compatibility when a card from "Matières à Côté" is selected
-  const sideCardCompatibilityBySlot = useMemo(() => {
-    if (!selectedSideCard) return null;
-    const targetCls = classes.find((c) => c.id === selectedSideCard.classId);
-    if (!targetCls) return null;
+  // Active waiting card is either currently dragged waiting card OR clicked selectedSideCard
+  const effectiveSideCard = useMemo(() => {
+    if (draggedItem?.type === 'side_card') {
+      return unplacedLessons.find((c) => c.id === draggedItem.cardId) || null;
+    }
+    return selectedSideCard;
+  }, [draggedItem, unplacedLessons, selectedSideCard]);
 
-    const maxP =
-      targetCls.section === 'KG'
-        ? 6
-        : targetCls.section === 'KG3_GS'
-        ? 7
-        : 8;
-
-    const teacherNorm = selectedSideCard.teacher.trim().toLowerCase();
-    const teacherProfile = teachers.find(
-      (t) => t.name.trim().toLowerCase() === teacherNorm
+  // Teacher unavailability lookup map
+  const teacherUnavailMap = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    teachers.forEach((t) =>
+      map.set(t.name.trim().toLowerCase(), new Set(t.unavailableSlots || []))
     );
-    const unavailSet = new Set(teacherProfile?.unavailableSlots || []);
-    const classUnavailSet = new Set(targetCls.unavailableSlots || []);
+    return map;
+  }, [teachers]);
+
+  // Core thorough conflict evaluator for any teacher(s) placed into targetCls at targetSlotKey
+  const checkTeacherPlacementConflicts = (
+    targetCls: SchoolClass,
+    targetSlotKey: string,
+    teacherRaw: string | undefined,
+    subTeacherRaw?: string,
+    jointWithClasses?: string[]
+  ): string[] => {
+    const reasons: string[] = [];
+    const [dayStr, periodStr] = targetSlotKey.split('_');
+    const day = dayStr as DayOfWeek;
+    const period = Number(periodStr);
+
+    const targetClockStr = getPeriodClockTime(targetCls.section, period);
+    const targetWindow = parseClockWindowMinutes(targetClockStr);
+    const jointSet = new Set(
+      (jointWithClasses || []).map((n) => n.trim().toLowerCase())
+    );
+
+    const individualTeachers = [
+      ...splitSlotTeachers(teacherRaw),
+      ...splitSlotTeachers(subTeacherRaw),
+    ];
+
+    for (const tName of individualTeachers) {
+      const tLower = tName.trim().toLowerCase();
+      if (!tLower || tLower === 'enseignant' || tLower === 'tbd') continue;
+
+      // 1. Declared unavailability
+      if (teacherUnavailMap.get(tLower)?.has(targetSlotKey)) {
+        reasons.push(
+          `${tName} est déclaré(e) indisponible le ${day} P${period} (${targetClockStr}).`
+        );
+      }
+
+      // 2. Teacher already teaching in another class (same period OR overlapping clock window)
+      for (const other of classes) {
+        if (other.id === targetCls.id) continue;
+        if (jointSet.has(other.name.trim().toLowerCase())) continue;
+
+        // Exact same day_period
+        const sameSlot = other.slots[targetSlotKey];
+        if (
+          sameSlot &&
+          (teacherMatchesSlot(tName, sameSlot.teacher) ||
+            (sameSlot.subTeacher &&
+              teacherMatchesSlot(tName, sameSlot.subTeacher)))
+        ) {
+          const otherClock = getPeriodClockTime(other.section, period);
+          reasons.push(
+            `${tName} est déjà occupé(e) en ${other.name} (${sameSlot.subject}) le ${day} P${period} (${otherClock}).`
+          );
+          continue;
+        }
+
+        // Cross-department clock overlap on the same day (different period number but overlapping times)
+        if (targetWindow) {
+          for (let op = 1; op <= 8; op++) {
+            if (op === period) continue;
+            const otherKey = `${day}_${op}`;
+            const otherSlot = other.slots[otherKey];
+            if (!otherSlot) continue;
+            if (
+              teacherMatchesSlot(tName, otherSlot.teacher) ||
+              (otherSlot.subTeacher &&
+                teacherMatchesSlot(tName, otherSlot.subTeacher))
+            ) {
+              const otherClockStr = getPeriodClockTime(other.section, op);
+              const otherWindow = parseClockWindowMinutes(otherClockStr);
+              if (clockWindowsOverlap(targetWindow, otherWindow)) {
+                reasons.push(
+                  `Chevauchement d'horaire : ${tName} enseigne déjà en ${other.name} (${otherSlot.subject}) le ${day} P${op} (${otherClockStr}) qui croise P${period} (${targetClockStr}).`
+                );
+              }
+            }
+          }
+        }
+      }
+    }
+
+    return Array.from(new Set(reasons));
+  };
+
+  // Comprehensive evaluator for grid-to-grid drop (checks BOTH directions of swap!)
+  const evaluateGridSwitchDropConflicts = (
+    targetCls: SchoolClass,
+    fromSlotKey: string,
+    toSlotKey: string
+  ): string[] => {
+    const reasons: string[] = [];
+    const slotA = targetCls.slots[fromSlotKey];
+    const slotB = targetCls.slots[toSlotKey];
+    const maxP = getMaxPeriodsForSection(targetCls.section);
     const lockedSet = new Set(lockedSlotsByClass[targetCls.id] || []);
+    const classUnavailSet = new Set(targetCls.unavailableSlots || []);
+
+    const [toDay, toPStr] = toSlotKey.split('_');
+    const toP = Number(toPStr);
+    const [fromDay, fromPStr] = fromSlotKey.split('_');
+    const fromP = Number(fromPStr);
+
+    if (toP > maxP) {
+      reasons.push(
+        `Créneau hors horaire pour ${targetCls.name} (${toDay} P${toP}, maximum P${maxP}).`
+      );
+    }
+    if (classUnavailSet.has(toSlotKey)) {
+      reasons.push(
+        `La classe ${targetCls.name} est fermée sur ${toDay} P${toP}.`
+      );
+    }
+    if (frozenSet.has(targetCls.id)) {
+      reasons.push(
+        `Les positions de ${targetCls.name} sont gelées (🔒 Garder positions).`
+      );
+    }
+    if (lockedSet.has(fromSlotKey) || lockedSet.has(toSlotKey)) {
+      reasons.push(
+        `Un créneau verrouillé (🔒) est impliqué (${fromDay} P${fromP} ou ${toDay} P${toP}).`
+      );
+    }
+    if (slotA && frozenSubjects.includes(slotA.subject)) {
+      reasons.push(`La matière ${slotA.subject} est gelée (🔒).`);
+    }
+    if (slotB && frozenSubjects.includes(slotB.subject)) {
+      reasons.push(`La matière ${slotB.subject} est gelée (🔒).`);
+    }
+
+    if (slotA) {
+      reasons.push(
+        ...checkTeacherPlacementConflicts(
+          targetCls,
+          toSlotKey,
+          slotA.teacher,
+          slotA.subTeacher,
+          slotA.jointWithClasses
+        )
+      );
+    }
+
+    if (slotB) {
+      if (fromP > maxP) {
+        reasons.push(
+          `Permutation impossible : ${fromDay} P${fromP} est hors horaire pour ${slotB.subject}.`
+        );
+      }
+      const reverseConflicts = checkTeacherPlacementConflicts(
+        targetCls,
+        fromSlotKey,
+        slotB.teacher,
+        slotB.subTeacher,
+        slotB.jointWithClasses
+      );
+      reverseConflicts.forEach((rc) =>
+        reasons.push(`(Séance permutée ${slotB.subject}) ${rc}`)
+      );
+    }
+
+    return Array.from(new Set(reasons));
+  };
+
+  // Comprehensive evaluator for waiting-list card drop
+  const evaluateSideCardDropConflicts = (
+    card: UnplacedLessonCard,
+    targetCls: SchoolClass,
+    targetSlotKey: string
+  ): string[] => {
+    const reasons: string[] = [];
+    const maxP = getMaxPeriodsForSection(targetCls.section);
+    const lockedSet = new Set(lockedSlotsByClass[targetCls.id] || []);
+    const classUnavailSet = new Set(targetCls.unavailableSlots || []);
+    const [toDay, toPStr] = targetSlotKey.split('_');
+    const toP = Number(toPStr);
+    const existingSlot = targetCls.slots[targetSlotKey];
+
+    if (toP > maxP) {
+      reasons.push(
+        `Créneau hors horaire pour ${targetCls.name} (${toDay} P${toP}, maximum P${maxP}).`
+      );
+    }
+    if (classUnavailSet.has(targetSlotKey)) {
+      reasons.push(
+        `La classe ${targetCls.name} est fermée sur ${toDay} P${toP}.`
+      );
+    }
+    if (frozenSet.has(targetCls.id)) {
+      reasons.push(
+        `Les positions de ${targetCls.name} sont gelées (🔒 Garder positions).`
+      );
+    }
+    if (lockedSet.has(targetSlotKey)) {
+      reasons.push(`Le créneau ${toDay} P${toP} est verrouillé (🔒).`);
+    }
+    if (existingSlot && frozenSubjects.includes(existingSlot.subject)) {
+      reasons.push(
+        `La matière existante ${existingSlot.subject} est gelée (🔒).`
+      );
+    }
+
+    reasons.push(
+      ...checkTeacherPlacementConflicts(
+        targetCls,
+        targetSlotKey,
+        card.teacher,
+        card.subTeacher
+      )
+    );
+
+    return Array.from(new Set(reasons));
+  };
+
+  // Evaluate logical slot placement compatibility when a card from Waiting List is selected OR dragged
+  const sideCardCompatibilityBySlot = useMemo(() => {
+    if (!effectiveSideCard) return null;
+    const targetCls = classes.find((c) => c.id === effectiveSideCard.classId);
+    if (!targetCls) return null;
 
     const result: Record<
       string,
       {
         status: 'free_logical' | 'swap_logical' | 'blocked';
         reason: string;
+        conflicts: string[];
       }
     > = {};
 
     for (const day of DAYS_OF_WEEK) {
       for (let p = 1; p <= 8; p++) {
         const slotKey = `${day}_${p}`;
-        if (p > maxP) {
+        const conflicts = evaluateSideCardDropConflicts(
+          effectiveSideCard,
+          targetCls,
+          slotKey
+        );
+        if (conflicts.length > 0) {
           result[slotKey] = {
             status: 'blocked',
-            reason: `Hors horaire pour ${targetCls.name} (max P${maxP})`,
-          };
-          continue;
-        }
-        if (lockedSet.has(slotKey)) {
-          result[slotKey] = {
-            status: 'blocked',
-            reason: 'Créneau verrouillé (🔒)',
-          };
-          continue;
-        }
-        if (classUnavailSet.has(slotKey)) {
-          result[slotKey] = {
-            status: 'blocked',
-            reason: 'Classe fermée sur ce créneau',
-          };
-          continue;
-        }
-        if (unavailSet.has(slotKey)) {
-          result[slotKey] = {
-            status: 'blocked',
-            reason: `${selectedSideCard.teacher} est indisponible le ${day} P${p}`,
-          };
-          continue;
-        }
-
-        // Check if teacher is busy in another class at this exact slot
-        let busyInOtherClass: string | null = null;
-        for (const other of classes) {
-          if (other.id === targetCls.id) continue;
-          const otherSlot = other.slots[slotKey];
-          if (
-            otherSlot &&
-            (otherSlot.teacher.trim().toLowerCase() === teacherNorm ||
-              otherSlot.subTeacher?.trim().toLowerCase() === teacherNorm ||
-              otherSlot.assistantTeacher?.trim().toLowerCase() === teacherNorm)
-          ) {
-            busyInOtherClass = other.name;
-            break;
-          }
-        }
-
-        if (busyInOtherClass) {
-          result[slotKey] = {
-            status: 'blocked',
-            reason: `${selectedSideCard.teacher} enseigne déjà en ${busyInOtherClass} (${day} P${p})`,
+            reason: conflicts[0],
+            conflicts,
           };
           continue;
         }
@@ -440,30 +703,78 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
         if (!existingSlot) {
           result[slotKey] = {
             status: 'free_logical',
-            reason: `Place logique libre : ${selectedSideCard.teacher} est disponible`,
+            reason: `Place libre sans conflit : ${effectiveSideCard.teacher} est disponible`,
+            conflicts: [],
           };
         } else {
           result[slotKey] = {
             status: 'swap_logical',
-            reason: `Remplacer ${existingSlot.subject} (qui ira à côté) — ${selectedSideCard.teacher} est libre`,
+            reason: `Remplacer ${existingSlot.subject} (ira en liste d'attente) — ${effectiveSideCard.teacher} est libre`,
+            conflicts: [],
           };
         }
       }
     }
     return result;
-  }, [selectedSideCard, classes, teachers, lockedSlotsByClass]);
+  }, [
+    effectiveSideCard,
+    classes,
+    teachers,
+    lockedSlotsByClass,
+    frozenSet,
+    frozenSubjects,
+    teacherUnavailMap,
+  ]);
 
   const rowCompatibilityMap = useMemo(() => {
-    if (!activeSourceClass || !selectedSource) return null;
+    if (!activeSourceClass || !effectiveGridSource) return null;
     const lockedSet = new Set(lockedSlotsByClass[activeSourceClass.id] || []);
-    return evaluateRowSwitchCompatibility(
+    const base = evaluateRowSwitchCompatibility(
       activeSourceClass,
-      selectedSource.slotKey,
+      effectiveGridSource.slotKey,
       classes,
       teachers,
       lockedSet
     );
-  }, [activeSourceClass, selectedSource, classes, teachers, lockedSlotsByClass]);
+
+    // Enrich with out-of-hours, frozen classes/subjects, and cross-department clock overlaps
+    const enriched: Record<string, SwitchCandidateAssessment> = { ...base };
+    for (const day of DAYS_OF_WEEK) {
+      for (let p = 1; p <= 8; p++) {
+        const key = `${day}_${p}`;
+        if (key === effectiveGridSource.slotKey) continue;
+        const dropConflicts = evaluateGridSwitchDropConflicts(
+          activeSourceClass,
+          effectiveGridSource.slotKey,
+          key
+        );
+        if (dropConflicts.length > 0) {
+          enriched[key] = {
+            ...(enriched[key] || {
+              targetKey: key,
+              day,
+              period: p,
+              targetSlot: activeSourceClass.slots[key],
+              scoreDelta: -50,
+            }),
+            status: 'blocked',
+            scoreDelta: -50,
+            reason: dropConflicts[0],
+          };
+        }
+      }
+    }
+    return enriched;
+  }, [
+    activeSourceClass,
+    effectiveGridSource,
+    classes,
+    teachers,
+    lockedSlotsByClass,
+    frozenSet,
+    frozenSubjects,
+    teacherUnavailMap,
+  ]);
 
   const topRecommendedSwitches = useMemo(() => {
     if (!rowCompatibilityMap || !selectedSource) return [];
@@ -535,27 +846,74 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
     });
   }, [unplacedLessons, sideTrayFilterClassId, classes, selectedCategory]);
 
+  // Unified guarded handler for dropping or clicking a waiting-list card onto a period
+  const attemptPlaceSideCard = (
+    card: UnplacedLessonCard,
+    cls: SchoolClass,
+    slotKey: string
+  ) => {
+    const conflicts = evaluateSideCardDropConflicts(card, cls, slotKey);
+    if (conflicts.length > 0) {
+      setPendingConflictDrop({
+        mode: 'side_card_place',
+        classId: cls.id,
+        className: cls.name,
+        cardId: card.id,
+        targetSlotKey: slotKey,
+        subject: card.subject,
+        teacher: card.teacher,
+        displacedSlot: cls.slots[slotKey],
+        reasons: conflicts,
+      });
+      return;
+    }
+    onPlaceCardFromSideTray(card.id, cls.id, slotKey, true, false);
+    setSelectedSideCardId(null);
+  };
+
+  // Unified guarded handler for dragging or clicking a grid cell to another period on the same class row
+  const attemptGridSwitch = (
+    cls: SchoolClass,
+    fromSlotKey: string,
+    toSlotKey: string
+  ) => {
+    if (fromSlotKey === toSlotKey) return;
+    const sourceSlot = cls.slots[fromSlotKey];
+    const targetSlot = cls.slots[toSlotKey];
+    if (!sourceSlot && !targetSlot) return;
+
+    const conflicts = evaluateGridSwitchDropConflicts(cls, fromSlotKey, toSlotKey);
+    if (conflicts.length > 0) {
+      setPendingConflictDrop({
+        mode: 'grid_switch',
+        classId: cls.id,
+        className: cls.name,
+        fromSlotKey,
+        targetSlotKey: toSlotKey,
+        subject: sourceSlot?.subject || targetSlot?.subject || 'Séance',
+        teacher: sourceSlot?.teacher || targetSlot?.teacher || 'Enseignant',
+        displacedSlot: targetSlot,
+        reasons: conflicts,
+      });
+      return;
+    }
+
+    onSwitchSlots(cls.id, fromSlotKey, toSlotKey, false);
+    setSelectedSource(null);
+    setHoveredCandidate(null);
+  };
+
   const handleCellClick = (cls: SchoolClass, day: DayOfWeek, period: number) => {
     const slotKey = `${day}_${period}`;
 
-    // MODE 1: A card from "Matières à Côté" is currently selected for manual placement!
+    // MODE 1: A card from the bottom waiting list is currently selected for manual placement
     if (selectedSideCard) {
       if (selectedSideCard.classId !== cls.id) {
         setSelectedSideCardId(null);
         setSelectedSource({ classId: cls.id, slotKey });
         return;
       }
-      const compat = sideCardCompatibilityBySlot?.[slotKey];
-      if (compat && compat.status === 'blocked') {
-        return;
-      }
-      onPlaceCardFromSideTray(
-        selectedSideCard.id,
-        cls.id,
-        slotKey,
-        compat?.status === 'swap_logical'
-      );
-      setSelectedSideCardId(null);
+      attemptPlaceSideCard(selectedSideCard, cls, slotKey);
       return;
     }
 
@@ -570,15 +928,7 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
       return;
     }
 
-    const compat = rowCompatibilityMap?.[slotKey];
-    if (compat && compat.status === 'blocked') {
-      setHoveredCandidate(compat);
-      return;
-    }
-
-    onSwitchSlots(cls.id, selectedSource.slotKey, slotKey);
-    setSelectedSource(null);
-    setHoveredCandidate(null);
+    attemptGridSwitch(cls, selectedSource.slotKey, slotKey);
   };
 
   // Focus a conflict directly in the matrix
@@ -600,17 +950,17 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
 
   const rowHeightClass =
     gridDensity === 'large'
-      ? 'h-[66px]'
+      ? 'h-[62px]'
       : gridDensity === 'comfort'
-      ? 'h-[54px]'
-      : 'h-[42px]';
+      ? 'h-[50px]'
+      : 'h-[38px]';
 
   const minTableWidthClass =
     gridDensity === 'large'
-      ? 'min-w-[1680px]'
+      ? 'min-w-[1640px]'
       : gridDensity === 'comfort'
-      ? 'min-w-[1440px]'
-      : 'min-w-[1220px]';
+      ? 'min-w-[1380px]'
+      : 'min-w-[1160px]';
 
   return (
     <div className="space-y-3 no-print">
@@ -695,7 +1045,7 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
               </span>
             </button>
 
-            {/* BUTTON 4: MATIÈRES À CÔTÉ (SIDE TRAY) */}
+            {/* BUTTON 4: LISTE D'ATTENTE EN BAS (BOTTOM WAITING DOCK) */}
             <button
               type="button"
               onClick={() => setShowSideTray((v) => !v)}
@@ -708,11 +1058,11 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
               }`}
             >
               {showSideTray ? (
-                <PanelRightClose className="w-3.5 h-3.5" />
+                <PanelBottomClose className="w-3.5 h-3.5" />
               ) : (
-                <PanelRightOpen className="w-3.5 h-3.5" />
+                <PanelBottomOpen className="w-3.5 h-3.5" />
               )}
-              <span>Matières à Côté ({unplacedLessons.length})</span>
+              <span>Liste d'attente ({unplacedLessons.length})</span>
             </button>
 
             {/* BUTTON 5: RASSEMBLER 2 CLASSES / 2 PROFS */}
@@ -785,7 +1135,6 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                 const next = !isFullHeightGrid;
                 setIsFullHeightGrid(next);
                 if (next) {
-                  setShowSideTray(false);
                   setShowAiGeneratorPanel(false);
                 }
               }}
@@ -796,14 +1145,14 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                   ? 'bg-slate-800 border-slate-700 text-slate-200'
                   : 'bg-slate-100 border-slate-300 text-slate-800 hover:bg-slate-200'
               }`}
-              title="Agrandir la Vue d'Ensemble sur toute la largeur et hauteur"
+              title="Agrandir la hauteur de la Vue d'Ensemble"
             >
               {isFullHeightGrid ? (
                 <Minimize2 className="w-3.5 h-3.5" />
               ) : (
                 <Maximize2 className="w-3.5 h-3.5" />
               )}
-              <span>{isFullHeightGrid ? 'Vue Normale' : 'Plein Écran Grille'}</span>
+              <span>{isFullHeightGrid ? 'Hauteur Normale' : 'Plein Écran Grille'}</span>
             </button>
           </div>
         </div>
@@ -1660,7 +2009,7 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
             )}
           </div>
 
-          {/* Right: "Mettre à côté" + Edit + Cancel Actions */}
+          {/* Right: "Mettre en liste d'attente" + Edit + Cancel Actions */}
           <div className="flex items-center gap-2 shrink-0">
             {activeSourceSlot && (
               <button
@@ -1674,10 +2023,10 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                   setSelectedSource(null);
                 }}
                 className="px-3 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-bold flex items-center gap-1.5 shadow-2xs cursor-pointer"
-                title="Retirer cette séance de la grille et la garder à côté"
+                title="Retirer cette séance de la grille et la placer en bas dans la liste d'attente"
               >
-                <span>Mettre à côté</span>
-                <ArrowRight className="w-3.5 h-3.5" />
+                <ArrowDownToLine className="w-3.5 h-3.5" />
+                <span>Liste d'attente</span>
               </button>
             )}
 
@@ -1706,108 +2055,137 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
       )}
 
       {/* =====================================================================
-          6. ESPACE PRINCIPAL : VUE D'ENSEMBLE ULTRA-CLAIRE (GAUCHE) + MATIÈRES À CÔTÉ (DROITE)
+          6. ESPACE PRINCIPAL PLEINE LARGEUR : VUE D'ENSEMBLE ULTRA-CLAIRE (100% PAGE)
+             + INSPECTEUR EN DIRECT & LISTE D'ATTENTE EN BAS DU TABLEAU
          ===================================================================== */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
-        {/* LEFT COLUMN: MASTER ENSEMBLE TABLE */}
+      <div className="space-y-2.5 w-full">
+        {/* FULL-WIDTH MASTER ENSEMBLE TABLE */}
         <div
-          className={`${
-            showSideTray && !isFullHeightGrid ? 'lg:col-span-9' : 'lg:col-span-12'
-          } border rounded-xl overflow-hidden shadow-xs ${
+          className={`w-full border rounded-xl overflow-hidden shadow-xs ${
             darkMode
               ? 'bg-slate-900 border-slate-700'
               : 'bg-white border-slate-300'
           }`}
         >
-          {/* Active Manual Placement Banner when a Side Card is selected */}
-          {selectedSideCard && (
-            <div className="bg-emerald-800 text-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs border-b border-emerald-700">
+          {/* Active Drag or Manual Placement Banner */}
+          {effectiveSideCard && (
+            <div className="bg-emerald-800 text-white px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs border-b border-emerald-700">
               <div className="flex items-center gap-2">
                 <span className="px-2 py-0.5 rounded bg-emerald-400 text-slate-950 font-extrabold uppercase text-[10px]">
-                  Placement Manuel Actif
+                  {draggedItem?.type === 'side_card'
+                    ? 'Glisser-Déposer Actif'
+                    : 'Placement Manuel Actif'}
                 </span>
                 <span>
-                  Cliquez sur une case <strong>verte (✓ LIBRE)</strong> de la ligne{' '}
+                  Déposez ou cliquez sur une case{' '}
+                  <strong>verte (✓ LIBRE)</strong> de la ligne{' '}
                   <strong className="underline text-amber-300">
-                    {selectedSideCard.className}
+                    {effectiveSideCard.className}
                   </strong>{' '}
                   pour placer{' '}
                   <strong>
-                    {selectedSideCard.subject} ({selectedSideCard.teacher})
+                    {effectiveSideCard.subject} ({effectiveSideCard.teacher})
                   </strong>
-                  , ou sur une case <strong>ambre (⇄)</strong> pour échanger.
+                  , ou <strong>ambre (⇄)</strong> pour permuter. Les cases{' '}
+                  <strong className="text-rose-200">rouges (✕)</strong> sont en
+                  conflit (confirmation obligatoire).
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => setSelectedSideCardId(null)}
-                className="px-2.5 py-1 rounded bg-emerald-950 hover:bg-slate-900 text-emerald-100 text-xs font-bold cursor-pointer"
-              >
-                Annuler sélection
-              </button>
+              {selectedSideCard && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedSideCardId(null)}
+                  className="px-2.5 py-1 rounded bg-emerald-950 hover:bg-slate-900 text-emerald-100 text-xs font-bold cursor-pointer"
+                >
+                  Annuler sélection
+                </button>
+              )}
+            </div>
+          )}
+
+          {draggedItem?.type === 'grid_cell' && activeSourceClass && activeSourceSlot && (
+            <div className="bg-sky-900 text-white px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs border-b border-sky-700">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded bg-sky-400 text-slate-950 font-extrabold uppercase text-[10px]">
+                  Glisser-Déposer en cours
+                </span>
+                <span>
+                  <strong>
+                    {activeSourceSlot.subject} ({activeSourceSlot.teacher})
+                  </strong>{' '}
+                  — Ligne <strong className="text-amber-300">{activeSourceClass.name}</strong> :
+                  lâchez sur une case <strong>verte (✓)</strong> sans conflit, sur une case{' '}
+                  <strong className="text-rose-200">rouge (✕)</strong> pour forcer après confirmation,
+                  ou en bas dans la <strong>Liste d'attente</strong>.
+                </span>
+              </div>
             </div>
           )}
 
           {/* Legend strip right above table */}
           <div
-            className={`px-4 py-2 border-b flex flex-wrap items-center justify-between gap-3 text-xs ${
+            className={`px-3.5 py-2 border-b flex flex-wrap items-center justify-between gap-3 text-xs ${
               darkMode
                 ? 'bg-slate-900 border-slate-800 text-slate-300'
-                : 'bg-slate-50 border-slate-200 text-slate-700'
+                : 'bg-slate-100/90 border-slate-300 text-slate-700'
             }`}
           >
-            <div className="flex flex-wrap items-center gap-4">
+            <div className="flex flex-wrap items-center gap-3.5">
               <span className="font-extrabold text-slate-900 dark:text-white">
-                Vue d'Ensemble ({filteredClasses.length} classes affichées)
+                Vue d'Ensemble Pleine Largeur ({filteredClasses.length} classes)
               </span>
               <span className="text-slate-400">·</span>
-              <span className="inline-flex items-center gap-1.5 font-bold text-rose-700 dark:text-rose-400">
-                <span className="w-3 h-3 rounded-xs bg-rose-600 inline-block" />
-                Cadre Rouge = Conflit (Doublon / Pause / Indispo)
+              <span className="inline-flex items-center gap-1.5 font-bold text-emerald-700 dark:text-emerald-400">
+                <span className="w-3 h-3 rounded-xs bg-emerald-600 inline-block" />
+                Vert = Sans conflit (✓)
               </span>
               <span className="inline-flex items-center gap-1.5 font-bold text-amber-700 dark:text-amber-400">
                 <span className="w-3 h-3 rounded-xs bg-amber-500 inline-block" />
-                Cadre Orange = Contradiction 2 Départements
+                Orange = Échange / Avertissement
               </span>
-              <span className="inline-flex items-center gap-1.5 font-bold text-emerald-700 dark:text-emerald-400">
-                <span className="w-3 h-3 rounded-xs bg-emerald-600 inline-block" />
-                Cadre Vert = Place logique 100% libre
+              <span className="inline-flex items-center gap-1.5 font-bold text-rose-700 dark:text-rose-400">
+                <span className="w-3 h-3 rounded-xs bg-rose-600 inline-block" />
+                Rouge = Conflit (bloqué sauf confirmation)
               </span>
             </div>
 
-            <div className="text-[11px] text-slate-500">
-              1 clic = Sélectionner / Permuter · Double-clic = Éditer la séance
+            <div className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+              Glisser-déposer manuel vers une période ou la liste d'attente en bas · Double-clic = Éditer
             </div>
           </div>
 
           <div
-            className={`overflow-x-auto ${
-              isFullHeightGrid ? 'max-h-[82vh]' : 'max-h-[680px]'
+            className={`overflow-x-auto overflow-y-auto ${
+              isFullHeightGrid
+                ? 'max-h-[78vh]'
+                : showSideTray
+                ? 'max-h-[calc(100vh-310px)] min-h-[420px]'
+                : 'max-h-[75vh]'
             }`}
           >
             <table
               className={`w-full border-collapse table-fixed ${minTableWidthClass} select-none`}
             >
-              <thead className="sticky top-0 z-20">
+              <thead className="sticky top-0 z-20 shadow-2xs">
                 {/* Day Header Row */}
                 <tr
                   className={
                     darkMode
-                      ? 'bg-slate-900 text-slate-100 h-8'
-                      : 'bg-slate-100 text-slate-900 h-8'
+                      ? 'bg-slate-900 text-slate-100 h-7'
+                      : 'bg-slate-200/95 text-slate-900 h-7'
                   }
                 >
                   <th
                     rowSpan={2}
-                    className={`w-[178px] sticky left-0 z-30 border-b border-r-2 px-3 text-left text-xs font-extrabold tracking-tight ${
+                    className={`w-[152px] sticky left-0 z-30 border-b-2 border-r-2 px-2.5 text-left text-xs font-extrabold tracking-tight ${
                       darkMode
-                        ? 'bg-slate-900 border-slate-700 text-white'
-                        : 'bg-slate-100 border-slate-300 text-slate-950'
+                        ? 'bg-slate-900 border-slate-600 text-white'
+                        : 'bg-slate-200 border-slate-400 text-slate-950'
                     }`}
                   >
                     <div>Classe ({filteredClasses.length})</div>
-                    <div className="text-[10px] font-medium text-slate-500 mt-0.5">
-                      Département · Section
+                    <div className="text-[10px] font-medium text-slate-600 dark:text-slate-400 mt-0.5">
+                      Dépt · Section
                     </div>
                   </th>
                   {DAYS_OF_WEEK.map((day, dIdx) => (
@@ -1817,11 +2195,11 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                       className={`border-b border-r-2 text-center text-xs font-extrabold tracking-wide ${
                         darkMode
                           ? dIdx % 2 === 0
-                            ? 'bg-slate-900 border-slate-700 text-sky-300'
-                            : 'bg-slate-800/90 border-slate-700 text-indigo-300'
+                            ? 'bg-slate-900 border-slate-600 text-sky-300'
+                            : 'bg-slate-800 border-slate-600 text-indigo-300'
                           : dIdx % 2 === 0
-                          ? 'bg-slate-100 border-slate-400 text-slate-900'
-                          : 'bg-slate-200/75 border-slate-400 text-slate-950'
+                          ? 'bg-slate-200/95 border-slate-500 text-slate-950'
+                          : 'bg-slate-300/75 border-slate-500 text-slate-950'
                       }`}
                     >
                       {day}
@@ -1829,29 +2207,31 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                   ))}
                 </tr>
 
-                {/* Period Numbers Row (P1..P8 with half-day divider after P4) */}
+                {/* Period Numbers Row (1..8) */}
                 <tr
                   className={
                     darkMode
                       ? 'bg-slate-800 text-slate-200 h-6'
-                      : 'bg-slate-50 text-slate-700 h-6'
+                      : 'bg-slate-100 text-slate-800 h-6'
                   }
                 >
                   {DAYS_OF_WEEK.map((day) =>
                     [1, 2, 3, 4, 5, 6, 7, 8].map((p) => (
                       <th
                         key={`${day}_p_${p}`}
-                        className={`border-b border-r text-center text-[10px] font-bold font-mono tabular-nums ${
-                          darkMode ? 'border-slate-700' : 'border-slate-300'
+                        className={`border-b-2 border-r text-center text-[10px] font-extrabold font-mono tabular-nums ${
+                          darkMode
+                            ? 'border-slate-600'
+                            : 'border-slate-400'
                         } ${
                           p === 8
                             ? darkMode
-                              ? 'border-r-2 border-r-slate-600'
-                              : 'border-r-2 border-r-slate-400'
+                              ? 'border-r-2 border-r-slate-500'
+                              : 'border-r-2 border-r-slate-500'
                             : p === 4
                             ? darkMode
-                              ? 'border-r-2 border-r-sky-900/70'
-                              : 'border-r-2 border-r-slate-300'
+                              ? 'border-r-2 border-r-sky-800'
+                              : 'border-r-2 border-r-slate-400/80'
                             : ''
                         }`}
                         title={
@@ -1860,7 +2240,7 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                             : `Après-midi — Période ${p}`
                         }
                       >
-                        P{p}
+                        {p}
                       </th>
                     ))
                   )}
@@ -1869,11 +2249,15 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
 
               <tbody>
                 {filteredClasses.map((cls) => {
-                  const isRowActive = selectedSource?.classId === cls.id;
+                  const isRowActive = effectiveGridSource?.classId === cls.id;
                   const isSideCardTargetRow =
-                    selectedSideCard?.classId === cls.id;
+                    effectiveSideCard?.classId === cls.id;
+                  const isAnotherRowDimmedDuringDrag =
+                    Boolean(draggedItem) &&
+                    draggedItem?.classId !== cls.id;
                   const isClassFrozen = frozenSet.has(cls.id);
                   const lockedSet = new Set(lockedSlotsByClass[cls.id] || []);
+                  const maxP = getMaxPeriodsForSection(cls.section);
                   const officialDept = getClassOfficialDepartment(cls);
                   const currSec = getClassCurriculumSection(cls);
                   const catShort = `${CATEGORY_SHORT_LABELS[officialDept]} · ${getCurriculumShortLabel(currSec)}`;
@@ -1886,28 +2270,30 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                   return (
                     <tr
                       key={cls.id}
-                      className={`${rowHeightClass} transition-colors ${
+                      className={`${rowHeightClass} transition-opacity ${
                         isSideCardTargetRow
                           ? 'ring-2 ring-emerald-500 z-10 relative'
                           : isRowActive
                           ? 'ring-2 ring-sky-500 z-10 relative'
+                          : isAnotherRowDimmedDuringDrag
+                          ? 'opacity-45'
                           : ''
                       }`}
                     >
-                      {/* Sticky Left Column: Class Name + Conflict Badge + Rename (✏️) + Freeze (🔒) */}
+                      {/* Sticky Left Column: Class Name + Conflict Badge + Waiting Badge + Rename + Freeze */}
                       <td
-                        className={`sticky left-0 z-10 border-b border-r-2 px-2.5 py-1 text-left align-middle ${
+                        className={`sticky left-0 z-10 border-b border-r-2 px-2 py-0.5 text-left align-middle ${
                           isSideCardTargetRow
                             ? 'bg-emerald-950 text-white border-emerald-700'
                             : isRowActive
                             ? 'bg-sky-950 text-white border-sky-700'
                             : isClassFrozen
                             ? darkMode
-                              ? 'bg-amber-950/60 text-amber-100 border-slate-700'
-                              : 'bg-amber-50 text-slate-950 border-slate-300'
+                              ? 'bg-amber-950/60 text-amber-100 border-slate-600'
+                              : 'bg-amber-50 text-slate-950 border-slate-400'
                             : darkMode
-                            ? 'bg-slate-900 text-slate-100 border-slate-700'
-                            : 'bg-white text-slate-950 border-slate-300'
+                            ? 'bg-slate-900 text-slate-100 border-slate-600'
+                            : 'bg-slate-100/90 text-slate-950 border-slate-400'
                         }`}
                       >
                         {editingClassMetaId === cls.id ? (
@@ -1957,7 +2343,7 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                                 }}
                                 className="flex-1 px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-bold cursor-pointer"
                               >
-                                Enregistrer
+                                OK
                               </button>
                               <button
                                 type="button"
@@ -1971,19 +2357,19 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                         ) : (
                           <div className="flex items-center justify-between gap-1">
                             <div className="min-w-0 flex-1">
-                              <div className="text-xs font-extrabold leading-tight truncate flex items-center gap-1.5">
+                              <div className="text-[11.5px] font-extrabold leading-tight truncate flex items-center gap-1">
                                 <span className="truncate">{cls.name}</span>
                                 {classConflictsCount > 0 && (
                                   <span
-                                    title={`${classConflictsCount} conflit(s) ou contradiction(s) dans ${cls.name}`}
-                                    className="px-1.5 py-0.2 rounded bg-rose-600 text-white text-[9px] font-mono font-extrabold shrink-0"
+                                    title={`${classConflictsCount} conflit(s) dans ${cls.name}`}
+                                    className="px-1 py-0.2 rounded bg-rose-600 text-white text-[9px] font-mono font-extrabold shrink-0"
                                   >
-                                    ⚠️ {classConflictsCount}
+                                    ⚠{classConflictsCount}
                                   </span>
                                 )}
                                 {unplacedForThisClass > 0 && (
                                   <span
-                                    title={`${unplacedForThisClass} matière(s) à côté pour ${cls.name}`}
+                                    title={`${unplacedForThisClass} matière(s) en liste d'attente pour ${cls.name}`}
                                     className="px-1 rounded bg-indigo-600 text-white text-[9px] font-mono shrink-0"
                                   >
                                     +{unplacedForThisClass}
@@ -1991,12 +2377,12 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                                 )}
                               </div>
                               <div
-                                className={`text-[10px] leading-tight mt-0.5 truncate ${
+                                className={`text-[9.5px] leading-tight mt-0.5 truncate ${
                                   isRowActive || isSideCardTargetRow
                                     ? 'text-sky-200'
                                     : isClassFrozen
                                     ? 'text-amber-700 dark:text-amber-300 font-semibold'
-                                    : 'text-slate-500 dark:text-slate-400'
+                                    : 'text-slate-600 dark:text-slate-400'
                                 }`}
                               >
                                 {isClassFrozen
@@ -2016,7 +2402,7 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                                   setEditClassRoomVal(cls.room);
                                 }}
                                 title={`Renommer ou modifier le département de ${cls.name}`}
-                                className="p-1 rounded text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800 hover:text-indigo-600 transition-colors cursor-pointer"
+                                className="p-0.5 rounded text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800 hover:text-indigo-600 transition-colors cursor-pointer"
                               >
                                 <Edit3 className="w-3 h-3" />
                               </button>
@@ -2032,7 +2418,7 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                                     ? `Positions gardées pour ${cls.name} (cliquer pour débloquer)`
                                     : `Garder les positions des matières pour ${cls.name}`
                                 }
-                                className={`p-1 rounded transition-colors shrink-0 cursor-pointer ${
+                                className={`p-0.5 rounded transition-colors shrink-0 cursor-pointer ${
                                   isClassFrozen
                                     ? 'bg-amber-600 text-white hover:bg-amber-700'
                                     : 'text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-800 hover:text-slate-700'
@@ -2054,8 +2440,10 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                         [1, 2, 3, 4, 5, 6, 7, 8].map((period) => {
                           const slotKey = `${day}_${period}`;
                           const slot = cls.slots[slotKey];
+                          const isOutOfHours = period > maxP;
                           const isSourceCell =
-                            isRowActive && selectedSource?.slotKey === slotKey;
+                            isRowActive &&
+                            effectiveGridSource?.slotKey === slotKey;
                           const compat = isRowActive
                             ? rowCompatibilityMap?.[slotKey]
                             : undefined;
@@ -2068,8 +2456,11 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                             Boolean(
                               slot && frozenSubjects.includes(slot.subject)
                             );
+                          const isDragOverThisCell =
+                            dragOverTarget?.classId === cls.id &&
+                            dragOverTarget?.slotKey === slotKey;
 
-                          // Check if this exact cell has any conflict or contradiction!
+                          // Check if this exact cell has any existing conflict or contradiction
                           const cellConflicts =
                             conflictAnalysis.cellConflictMap.get(
                               `${cls.id}__${slotKey}`
@@ -2118,14 +2509,28 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                           const visual = slot
                             ? getSubjectVisualStyle(slot.subject)
                             : {
-                                bgHex: darkMode ? '#0f172a' : '#f8fafc',
-                                textHex: darkMode ? '#64748b' : '#94a3b8',
+                                bgHex: isOutOfHours
+                                  ? darkMode
+                                    ? '#1e293b'
+                                    : '#d8dee6'
+                                  : darkMode
+                                  ? '#0f172a'
+                                  : '#ffffff',
+                                textHex: darkMode ? '#64748b' : '#64748b',
                                 borderHex: '#cbd5e1',
                               };
 
-                          // Overlay for Row Switch, Side Card Placement, OR Conflict Signaling
+                          // Live highlight overlay for Drag-and-Drop, Row Switch, Side Card Placement, OR Conflict Signaling
                           let cellRingClass = '';
-                          if (isSideCardTargetRow && sideCompat) {
+                          if (isDragOverThisCell) {
+                            const targetBlocked =
+                              (isSideCardTargetRow &&
+                                sideCompat?.status === 'blocked') ||
+                              (isRowActive && compat?.status === 'blocked');
+                            cellRingClass = targetBlocked
+                              ? 'ring-3 ring-inset ring-rose-600 brightness-95 z-20'
+                              : 'ring-3 ring-inset ring-emerald-500 scale-[1.03] z-20 shadow-md';
+                          } else if (isSideCardTargetRow && sideCompat) {
                             if (sideCompat.status === 'free_logical') {
                               cellRingClass =
                                 'ring-2 ring-inset ring-emerald-600 bg-emerald-100! cursor-pointer hover:brightness-95';
@@ -2133,7 +2538,8 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                               cellRingClass =
                                 'ring-2 ring-inset ring-amber-500 cursor-pointer hover:brightness-105';
                             } else {
-                              cellRingClass = 'opacity-30 cursor-not-allowed';
+                              cellRingClass =
+                                'ring-2 ring-inset ring-rose-500/70 opacity-40';
                             }
                           } else if (isRowActive && !isSourceCell && compat) {
                             if (compat.status === 'optimal') {
@@ -2143,7 +2549,8 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                               cellRingClass =
                                 'ring-2 ring-inset ring-amber-500 cursor-pointer';
                             } else {
-                              cellRingClass = 'opacity-35 cursor-not-allowed';
+                              cellRingClass =
+                                'ring-2 ring-inset ring-rose-500/70 opacity-40';
                             }
                           } else if (hasCriticalConflict) {
                             cellRingClass =
@@ -2157,42 +2564,96 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                             <td
                               key={slotKey}
                               draggable={Boolean(slot)}
-                              onDragStart={() => {
-                                if (slot) {
-                                  setDraggedItem({
-                                    type: 'grid_cell',
+                              onDragStart={(e) => {
+                                if (!slot) return;
+                                e.dataTransfer.effectAllowed = 'move';
+                                e.dataTransfer.setData(
+                                  'text/plain',
+                                  `${cls.id}::${slotKey}`
+                                );
+                                setSelectedSideCardId(null);
+                                setDraggedItem({
+                                  type: 'grid_cell',
+                                  classId: cls.id,
+                                  slotKey,
+                                });
+                                setInspectedLesson({
+                                  subject: slot.subject,
+                                  subSubject: slot.subSubject,
+                                  teacher: slot.teacher,
+                                  subTeacher: slot.subTeacher,
+                                  assistantTeacher: slot.assistantTeacher,
+                                  className: cls.name,
+                                  departmentLabel: catShort,
+                                  day,
+                                  period,
+                                  clockTime: getPeriodClockTime(
+                                    cls.section,
+                                    period
+                                  ),
+                                  room: slot.room || cls.room,
+                                  source: 'grid',
+                                  conflictTitles: cellConflicts.map(
+                                    (c) => `${c.title} : ${c.description}`
+                                  ),
+                                });
+                              }}
+                              onDragEnd={() => {
+                                setDraggedItem(null);
+                                setDragOverTarget(null);
+                                setIsDraggingOverWaitingDock(false);
+                              }}
+                              onDragOver={(e) => {
+                                if (!draggedItem) return;
+                                if (draggedItem.classId !== cls.id) return;
+                                e.preventDefault();
+                                e.dataTransfer.dropEffect = 'move';
+                                if (
+                                  dragOverTarget?.classId !== cls.id ||
+                                  dragOverTarget?.slotKey !== slotKey
+                                ) {
+                                  setDragOverTarget({
                                     classId: cls.id,
                                     slotKey,
                                   });
                                 }
                               }}
-                              onDragOver={(e) => e.preventDefault()}
+                              onDragLeave={() => {
+                                if (
+                                  dragOverTarget?.classId === cls.id &&
+                                  dragOverTarget?.slotKey === slotKey
+                                ) {
+                                  setDragOverTarget(null);
+                                }
+                              }}
                               onDrop={(e) => {
                                 e.preventDefault();
+                                setDragOverTarget(null);
+                                setIsDraggingOverWaitingDock(false);
                                 if (!draggedItem) return;
+
                                 if (
                                   draggedItem.type === 'side_card' &&
                                   draggedItem.classId === cls.id
                                 ) {
-                                  onPlaceCardFromSideTray(
-                                    draggedItem.cardId,
-                                    cls.id,
-                                    slotKey,
-                                    true
+                                  const card = unplacedLessons.find(
+                                    (u) => u.id === draggedItem.cardId
                                   );
-                                  setSelectedSideCardId(null);
+                                  setDraggedItem(null);
+                                  if (card) {
+                                    attemptPlaceSideCard(card, cls, slotKey);
+                                  }
                                 } else if (
                                   draggedItem.type === 'grid_cell' &&
                                   draggedItem.classId === cls.id &&
                                   draggedItem.slotKey !== slotKey
                                 ) {
-                                  onSwitchSlots(
-                                    cls.id,
-                                    draggedItem.slotKey,
-                                    slotKey
-                                  );
+                                  const fromKey = draggedItem.slotKey;
+                                  setDraggedItem(null);
+                                  attemptGridSwitch(cls, fromKey, slotKey);
+                                } else {
+                                  setDraggedItem(null);
                                 }
-                                setDraggedItem(null);
                               }}
                               onClick={() => handleCellClick(cls, day, period)}
                               onDoubleClick={() =>
@@ -2202,6 +2663,56 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                                 if (isRowActive && compat) {
                                   setHoveredCandidate(compat);
                                 }
+                                if (slot || (isRowActive && compat) || (isSideCardTargetRow && sideCompat)) {
+                                  const statusHint: InspectedLessonInfo['statusHint'] =
+                                    isSideCardTargetRow && sideCompat
+                                      ? {
+                                          tone:
+                                            sideCompat.status === 'free_logical'
+                                              ? 'ok'
+                                              : sideCompat.status === 'swap_logical'
+                                              ? 'warn'
+                                              : 'error',
+                                          text: sideCompat.reason,
+                                        }
+                                      : isRowActive && !isSourceCell && compat
+                                      ? {
+                                          tone:
+                                            compat.status === 'optimal'
+                                              ? 'ok'
+                                              : compat.status === 'possible_warn'
+                                              ? 'warn'
+                                              : 'error',
+                                          text: compat.reason,
+                                        }
+                                      : undefined;
+
+                                  setInspectedLesson({
+                                    subject: slot
+                                      ? slot.subject
+                                      : isOutOfHours
+                                      ? 'Hors horaire (×)'
+                                      : 'Créneau libre',
+                                    subSubject: slot?.subSubject,
+                                    teacher: slot ? slot.teacher : 'Aucun enseignant',
+                                    subTeacher: slot?.subTeacher,
+                                    assistantTeacher: slot?.assistantTeacher,
+                                    className: cls.name,
+                                    departmentLabel: catShort,
+                                    day,
+                                    period,
+                                    clockTime: getPeriodClockTime(
+                                      cls.section,
+                                      period
+                                    ),
+                                    room: slot?.room || cls.room,
+                                    source: 'grid',
+                                    conflictTitles: cellConflicts.map(
+                                      (c) => `${c.title} : ${c.description}`
+                                    ),
+                                    statusHint,
+                                  });
+                                }
                               }}
                               onMouseLeave={() => {
                                 if (hoveredCandidate?.targetKey === slotKey) {
@@ -2209,24 +2720,20 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                                 }
                               }}
                               style={{
-                                backgroundColor: slot
-                                  ? visual.bgHex
-                                  : darkMode
-                                  ? '#0f172a'
-                                  : '#f8fafc',
+                                backgroundColor: visual.bgHex,
                                 color: visual.textHex,
                               }}
                               title={
                                 cellConflicts.length > 0
                                   ? `⚠️ CONFLIT DÉTECTÉ :\n${cellConflicts
                                       .map((c) => `• ${c.title}: ${c.description}`)
-                                      .join('\n')}\n(Cliquez sur la case pour voir les solutions vertes sans conflit)`
+                                      .join('\n')}\n(Glissez cette matière sur une case verte ou vers la liste d'attente en bas)`
                                   : isSideCardTargetRow && sideCompat
-                                  ? `[Placement ${selectedSideCard?.subject}] ${sideCompat.reason}`
+                                  ? `[Placement ${effectiveSideCard?.subject}] ${sideCompat.reason}`
                                   : compat && isRowActive && !isSourceCell
-                                  ? `[Switch ${
+                                  ? `[${
                                       compat.status === 'blocked'
-                                        ? 'BLOQUÉ'
+                                        ? 'CONFLIT'
                                         : 'COMPATIBLE'
                                     }] ${compat.reason}`
                                   : slot
@@ -2235,22 +2742,28 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                                       period
                                     )})\nMatière : ${slot.subject}\nEnseignant : ${
                                       slot.teacher
-                                    }`
+                                    }\n(Glisser pour déplacer ou mettre en liste d'attente)`
+                                  : isOutOfHours
+                                  ? `${cls.name} · ${day} P${period} — Hors horaire (max P${maxP})`
                                   : `${cls.name} · ${day} P${period} — Créneau libre`
                               }
-                              className={`border-b border-r px-1 py-0.5 text-center align-middle relative transition-all cursor-pointer ${
+                              className={`border-b border-r px-0.5 py-0.5 text-center align-middle relative transition-all ${
+                                slot
+                                  ? 'cursor-grab active:cursor-grabbing'
+                                  : 'cursor-pointer'
+                              } ${
                                 darkMode
                                   ? 'border-slate-700'
-                                  : 'border-slate-300'
+                                  : 'border-slate-400/80'
                               } ${
                                 period === 8
                                   ? darkMode
                                     ? 'border-r-2 border-r-slate-500'
-                                    : 'border-r-2 border-r-slate-400'
+                                    : 'border-r-2 border-r-slate-600'
                                   : period === 4
                                   ? darkMode
                                     ? 'border-r-2 border-r-slate-700'
-                                    : 'border-r-2 border-r-slate-300'
+                                    : 'border-r-2 border-r-slate-400'
                                   : ''
                               } ${
                                 isSourceCell
@@ -2258,16 +2771,16 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                                   : cellRingClass
                               } ${isDimmed ? 'opacity-20' : ''}`}
                             >
-                              {/* Top-Left / Top-Full Alert Banner when Cell has a Conflict or Contradiction */}
+                              {/* Top Alert Banner when Cell has a Conflict */}
                               {primaryConflict && (
                                 <div
-                                  className={`w-full text-[8.5px] font-extrabold leading-none py-0.5 px-0.5 rounded-t truncate mb-0.5 ${
+                                  className={`w-full text-[8px] font-extrabold leading-none py-0.5 px-0.5 rounded-t truncate mb-0.5 ${
                                     hasCriticalConflict
                                       ? 'bg-rose-600 text-white'
                                       : 'bg-amber-500 text-slate-950'
                                   }`}
                                 >
-                                  ⚠️ {primaryConflict.badgeLabel}
+                                  ⚠ {primaryConflict.badgeLabel}
                                 </div>
                               )}
 
@@ -2277,7 +2790,7 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
 
                               {!isLocked && !primaryConflict && isAnyIntercalated && (
                                 <span
-                                  className={`absolute top-0 right-0 px-1 text-[8px] font-extrabold leading-none rounded-bl ${
+                                  className={`absolute top-0 right-0 px-0.5 text-[8px] font-extrabold leading-none rounded-bl ${
                                     hasJointClass
                                       ? 'bg-indigo-800 text-white'
                                       : 'bg-slate-800/85 text-amber-200'
@@ -2287,10 +2800,10 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                                 </span>
                               )}
 
-                              {/* Badge when placing a Side Card */}
+                              {/* Badge when placing/dragging a Waiting List Card */}
                               {isSideCardTargetRow && sideCompat && (
                                 <span
-                                  className={`absolute bottom-0 right-0 px-1 text-[8.5px] font-mono font-extrabold leading-none ${
+                                  className={`absolute bottom-0 right-0 px-1 text-[8.5px] font-mono font-extrabold leading-none rounded-tl ${
                                     sideCompat.status === 'free_logical'
                                       ? 'bg-emerald-700 text-white'
                                       : sideCompat.status === 'swap_logical'
@@ -2306,13 +2819,13 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                                 </span>
                               )}
 
-                              {/* Switch compatibility badge when row is in Switch Mode */}
+                              {/* Switch/Drag compatibility badge when row is active */}
                               {!isSideCardTargetRow &&
                                 isRowActive &&
                                 !isSourceCell &&
                                 compat && (
                                   <span
-                                    className={`absolute bottom-0 right-0 px-1 text-[8.5px] font-mono font-extrabold leading-none ${
+                                    className={`absolute bottom-0 right-0 px-1 text-[8.5px] font-mono font-extrabold leading-none rounded-tl ${
                                       compat.status === 'optimal'
                                         ? 'bg-emerald-700 text-white'
                                         : compat.status === 'possible_warn'
@@ -2329,20 +2842,20 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                                 )}
 
                               {slot ? (
-                                <div className="flex flex-col justify-center items-center h-full overflow-hidden leading-tight">
+                                <div className="flex flex-col justify-center items-center h-full overflow-hidden leading-tight px-0.5">
                                   <div
                                     className={`${
                                       gridDensity === 'large'
-                                        ? 'text-xs'
+                                        ? 'text-[11.5px]'
                                         : gridDensity === 'comfort'
-                                        ? 'text-[11px]'
-                                        : 'text-[10px]'
-                                    } font-extrabold tracking-tight truncate w-full`}
+                                        ? 'text-[10.5px]'
+                                        : 'text-[9.5px]'
+                                    } font-extrabold tracking-tight leading-[1.1] line-clamp-2 w-full`}
                                   >
                                     {slot.subject}
                                   </div>
                                   {slot.subSubject && (
-                                    <div className="text-[9px] font-bold truncate w-full border-t border-current/25 mt-0.5 pt-0.5">
+                                    <div className="text-[8.5px] font-bold truncate w-full border-t border-current/25 mt-0.5 pt-0.5">
                                       {slot.subSubject}
                                     </div>
                                   )}
@@ -2350,8 +2863,8 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                                     <div
                                       className={`${
                                         gridDensity === 'large'
-                                          ? 'text-[10.5px]'
-                                          : 'text-[9.5px]'
+                                          ? 'text-[10px]'
+                                          : 'text-[8.5px]'
                                       } font-semibold opacity-90 truncate w-full mt-0.5`}
                                     >
                                       {slot.teacher}
@@ -2361,9 +2874,13 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
                                     </div>
                                   )}
                                 </div>
+                              ) : isOutOfHours ? (
+                                <div className="text-xs font-bold text-slate-500/80 dark:text-slate-500 select-none">
+                                  ×
+                                </div>
                               ) : isSideCardTargetRow &&
                                 sideCompat?.status === 'free_logical' ? (
-                                <div className="text-[10px] font-extrabold text-emerald-800">
+                                <div className="text-[9.5px] font-extrabold text-emerald-800">
                                   + Placer
                                 </div>
                               ) : (
@@ -2383,303 +2900,650 @@ export const MasterEnsembleMatrix: React.FC<MasterEnsembleMatrixProps> = ({
           </div>
         </div>
 
-        {/* RIGHT COLUMN: BAC DES MATIÈRES À CÔTÉ (RÉSERVE MANUELLE & SANS PLACE LOGIQUE) */}
-        {showSideTray && !isFullHeightGrid && (
-          <aside
-            onDragOver={(e) => e.preventDefault()}
+        {/* =====================================================================
+            7. BARRE INFÉRIEURE STYLE aSc TIMETABLES :
+               INSPECTEUR EN DIRECT (GAUCHE) + LISTE D'ATTENTE GLISSER-DÉPOSER (DROITE)
+           ===================================================================== */}
+        {(showSideTray || draggedItem?.type === 'grid_cell') && (
+          <section
+            onDragOver={(e) => {
+              if (draggedItem?.type === 'grid_cell') {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'move';
+                setIsDraggingOverWaitingDock(true);
+              }
+            }}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                setIsDraggingOverWaitingDock(false);
+              }
+            }}
             onDrop={(e) => {
               e.preventDefault();
+              setIsDraggingOverWaitingDock(false);
+              setDragOverTarget(null);
               if (draggedItem && draggedItem.type === 'grid_cell') {
                 onMoveSlotToSideTray(draggedItem.classId, draggedItem.slotKey);
+                setShowSideTray(true);
                 setDraggedItem(null);
                 setSelectedSource(null);
               }
             }}
-            className={`lg:col-span-3 border rounded-xl p-3.5 space-y-3 flex flex-col max-h-[680px] ${
-              darkMode
+            className={`w-full border-2 rounded-xl overflow-hidden shadow-sm transition-all flex flex-col lg:flex-row ${
+              isDraggingOverWaitingDock
+                ? 'border-indigo-500 ring-4 ring-indigo-500/25 bg-indigo-50 dark:bg-indigo-950/60'
+                : draggedItem?.type === 'grid_cell'
+                ? 'border-indigo-400 border-dashed bg-indigo-50/40 dark:bg-slate-900'
+                : darkMode
                 ? 'bg-slate-900 border-slate-700 text-slate-100'
-                : 'bg-white border-slate-300 text-slate-900 shadow-2xs'
+                : 'bg-slate-100 border-slate-300 text-slate-900'
             }`}
           >
-            {/* Header of Side Tray */}
-            <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-200 dark:border-slate-800">
-              <div className="flex items-center gap-2">
-                <div className="w-7 h-7 rounded-lg bg-indigo-600 text-white flex items-center justify-center shrink-0">
-                  <Inbox className="w-4 h-4" />
+            {/* LEFT: LIVE LESSON INSPECTOR (aSc Bottom-Left Info Panel) */}
+            <div className="w-full lg:w-[300px] xl:w-[340px] shrink-0 bg-slate-900 text-slate-100 p-3 flex flex-col justify-between border-b lg:border-b-0 lg:border-r border-slate-700">
+              {inspectedLesson ? (
+                <div className="space-y-1.5">
+                  <div className="flex items-start gap-2.5">
+                    <div
+                      style={{
+                        backgroundColor: getSubjectVisualStyle(
+                          inspectedLesson.subject
+                        ).bgHex,
+                        color: getSubjectVisualStyle(inspectedLesson.subject)
+                          .textHex,
+                      }}
+                      className="w-11 h-11 rounded-md border border-white/20 flex items-center justify-center text-[10px] font-extrabold text-center px-1 leading-tight shrink-0 shadow-xs"
+                    >
+                      {inspectedLesson.subject.slice(0, 8)}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-sm font-extrabold text-amber-300 leading-tight truncate">
+                        {inspectedLesson.subject}
+                        {inspectedLesson.subSubject
+                          ? ` / ${inspectedLesson.subSubject}`
+                          : ''}
+                      </div>
+                      <div className="text-xs font-bold text-white truncate mt-0.5">
+                        {inspectedLesson.className}{' '}
+                        <span className="text-[10px] font-medium text-slate-400">
+                          · {inspectedLesson.departmentLabel}
+                        </span>
+                      </div>
+                      <div className="text-xs font-semibold text-amber-200/90 truncate mt-0.5">
+                        {inspectedLesson.teacher}
+                        {inspectedLesson.subTeacher
+                          ? ` / ${inspectedLesson.subTeacher}`
+                          : ''}
+                        {inspectedLesson.assistantTeacher
+                          ? ` + ${inspectedLesson.assistantTeacher}`
+                          : ''}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 text-[10.5px] text-slate-300 pt-1 border-t border-slate-800">
+                    {inspectedLesson.day && inspectedLesson.period ? (
+                      <span className="inline-flex items-center gap-1 font-mono bg-slate-800 px-1.5 py-0.5 rounded">
+                        <Clock className="w-3 h-3 text-sky-400" />
+                        {inspectedLesson.day} P{inspectedLesson.period}
+                        {inspectedLesson.clockTime
+                          ? ` (${inspectedLesson.clockTime})`
+                          : ''}
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 bg-indigo-900/80 text-indigo-200 px-1.5 py-0.5 rounded font-semibold">
+                        En liste d'attente
+                      </span>
+                    )}
+                    {inspectedLesson.room && (
+                      <span className="text-slate-400">
+                        Salle : {inspectedLesson.room}
+                      </span>
+                    )}
+                  </div>
+
+                  {inspectedLesson.statusHint && (
+                    <div
+                      className={`text-[10.5px] font-semibold px-2 py-1 rounded border ${
+                        inspectedLesson.statusHint.tone === 'ok'
+                          ? 'bg-emerald-950/90 border-emerald-600 text-emerald-200'
+                          : inspectedLesson.statusHint.tone === 'warn'
+                          ? 'bg-amber-950/90 border-amber-500 text-amber-200'
+                          : 'bg-rose-950/90 border-rose-500 text-rose-200'
+                      }`}
+                    >
+                      {inspectedLesson.statusHint.text}
+                    </div>
+                  )}
+
+                  {!inspectedLesson.statusHint &&
+                    inspectedLesson.conflictTitles &&
+                    inspectedLesson.conflictTitles.length > 0 && (
+                      <div className="text-[10.5px] font-semibold px-2 py-1 rounded bg-rose-950/90 border border-rose-500 text-rose-200 line-clamp-2">
+                        ⚠ {inspectedLesson.conflictTitles[0]}
+                      </div>
+                    )}
                 </div>
-                <div>
-                  <h3 className="text-xs font-extrabold tracking-tight">
-                    Matières à Côté ({unplacedLessons.length})
-                  </h3>
-                  <p className="text-[10px] text-slate-500">
-                    Réserve manuelle & sans place logique
+              ) : (
+                <div className="h-full flex flex-col justify-center space-y-1 text-xs text-slate-300">
+                  <div className="font-extrabold text-amber-300 flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Inspecteur de Séance</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 leading-snug">
+                    Survolez ou glissez une matière pour voir l'enseignant, l'horaire et la disponibilité en direct.
                   </p>
                 </div>
-              </div>
-
-              {unplacedLessons.length > 0 && (
-                <button
-                  type="button"
-                  onClick={onAutoPlaceSideTrayCards}
-                  title="Placer automatiquement toutes les cartes qui ont une place logique libre"
-                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
-                >
-                  <Check className="w-3 h-3" />
-                  <span>Placer Auto</span>
-                </button>
               )}
             </div>
 
-            {/* Quick Form: Add a Subject Manually to Side Tray */}
-            <div
-              className={`p-2.5 rounded-lg border space-y-2 ${
-                darkMode
-                  ? 'bg-slate-800/80 border-slate-700'
-                  : 'bg-slate-50 border-slate-200'
-              }`}
-            >
-              <div className="text-[11px] font-bold text-slate-700 dark:text-slate-200 flex items-center justify-between">
-                <span>+ Mettre une matière à côté :</span>
-                <span className="text-[10px] font-normal text-slate-400">
-                  ou glisser depuis la grille
-                </span>
-              </div>
+            {/* RIGHT: HORIZONTAL WAITING LIST DOCK (LISTE D'ATTENTE EN BAS DU TABLEAU) */}
+            <div className="flex-1 min-w-0 p-2.5 flex flex-col gap-2">
+              {/* Top Bar of Waiting List */}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <div className="flex items-center gap-1.5">
+                    <div className="w-6 h-6 rounded-md bg-indigo-600 text-white flex items-center justify-center shrink-0">
+                      <Inbox className="w-3.5 h-3.5" />
+                    </div>
+                    <h3 className="text-xs font-extrabold tracking-tight">
+                      Liste d'attente ({unplacedLessons.length})
+                    </h3>
+                  </div>
 
-              <div className="grid grid-cols-2 gap-1.5">
-                <select
-                  value={newTrayClassId}
-                  onChange={(e) => setNewTrayClassId(e.target.value)}
-                  aria-label="Classe pour matière à côté"
-                  className={`px-2 py-1 text-xs border rounded-md ${
-                    darkMode
-                      ? 'bg-slate-900 border-slate-700 text-white'
-                      : 'bg-white border-slate-300 text-slate-900'
-                  }`}
-                >
-                  {classes.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-
-                <div className="flex items-center gap-1">
-                  <input
-                    type="number"
-                    min={1}
-                    max={10}
-                    value={newTrayPeriods}
-                    onChange={(e) =>
-                      setNewTrayPeriods(
-                        Math.max(1, Math.min(10, Number(e.target.value) || 1))
-                      )
-                    }
-                    className={`w-12 px-1.5 py-1 text-xs border rounded-md text-center font-mono tabular-nums ${
+                  {/* Filter by class inside Waiting List */}
+                  <select
+                    value={sideTrayFilterClassId}
+                    onChange={(e) => setSideTrayFilterClassId(e.target.value)}
+                    aria-label="Filtrer la liste d'attente par classe"
+                    className={`px-2 py-1 text-[11px] font-semibold border rounded-md ${
                       darkMode
-                        ? 'bg-slate-900 border-slate-700 text-white'
-                        : 'bg-white border-slate-300 text-slate-900'
+                        ? 'bg-slate-800 border-slate-700 text-slate-200'
+                        : 'bg-white border-slate-300 text-slate-800'
                     }`}
-                    title="Nombre de séances à mettre à côté"
-                  />
-                  <span className="text-[10px] text-slate-500">séance(s)</span>
+                  >
+                    <option value="ALL">
+                      Filtre : Toutes les classes ({filteredSideCards.length})
+                    </option>
+                    {classes.map((c) => {
+                      const cnt = unplacedLessons.filter(
+                        (u) => u.classId === c.id
+                      ).length;
+                      if (cnt === 0) return null;
+                      return (
+                        <option key={c.id} value={c.id}>
+                          {c.name} ({cnt})
+                        </option>
+                      );
+                    })}
+                  </select>
+
+                  {draggedItem?.type === 'grid_cell' && (
+                    <span className="px-2.5 py-0.5 rounded-md bg-indigo-600 text-white text-[11px] font-extrabold animate-pulse flex items-center gap-1">
+                      <ArrowDownToLine className="w-3 h-3" />
+                      Déposez ici pour mettre en liste d'attente
+                    </span>
+                  )}
+                </div>
+
+                {/* Actions: + Ajouter, Placer Auto, Vider */}
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowAddToWaitingForm((v) => !v)}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold border flex items-center gap-1 cursor-pointer transition-colors ${
+                      showAddToWaitingForm
+                        ? 'bg-indigo-600 text-white border-indigo-700'
+                        : darkMode
+                        ? 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+                        : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-50'
+                    }`}
+                  >
+                    <Plus className="w-3 h-3" />
+                    <span>Ajouter carte</span>
+                  </button>
+
+                  {unplacedLessons.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={onAutoPlaceSideTrayCards}
+                      title="Placer automatiquement toutes les cartes sans conflit"
+                      className="px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Check className="w-3 h-3" />
+                      <span>Placer Auto</span>
+                    </button>
+                  )}
+
+                  {unplacedLessons.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={onClearSideTray}
+                      title="Vider toute la liste d'attente"
+                      className="px-2 py-1 rounded-md border border-slate-300 dark:border-slate-700 text-slate-500 hover:text-rose-600 hover:border-rose-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      <span className="hidden sm:inline">Vider</span>
+                    </button>
+                  )}
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-1.5">
-                <input
-                  type="text"
-                  list="side-tray-subjects-list"
-                  value={newTraySubject}
-                  onChange={(e) => handleSelectTraySubject(e.target.value)}
-                  placeholder="Matière (ex: Maths)"
-                  className={`px-2 py-1 text-xs border rounded-md ${
+              {/* Collapsible Horizontal Quick-Add Form */}
+              {showAddToWaitingForm && (
+                <div
+                  className={`p-2 rounded-lg border flex flex-wrap items-center gap-2 ${
                     darkMode
-                      ? 'bg-slate-900 border-slate-700 text-white'
-                      : 'bg-white border-slate-300 text-slate-900'
+                      ? 'bg-slate-800/90 border-slate-700'
+                      : 'bg-white border-slate-300'
                   }`}
-                />
-                <datalist id="side-tray-subjects-list">
-                  {allDistinctSubjects.map((s) => (
-                    <option key={s} value={s} />
-                  ))}
-                </datalist>
+                >
+                  <select
+                    value={newTrayClassId}
+                    onChange={(e) => setNewTrayClassId(e.target.value)}
+                    aria-label="Classe pour liste d'attente"
+                    className={`px-2 py-1 text-xs border rounded-md ${
+                      darkMode
+                        ? 'bg-slate-900 border-slate-700 text-white'
+                        : 'bg-slate-50 border-slate-300 text-slate-900'
+                    }`}
+                  >
+                    {classes.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name}
+                      </option>
+                    ))}
+                  </select>
 
-                <input
-                  type="text"
-                  list="side-tray-teachers-list"
-                  value={newTrayTeacher}
-                  onChange={(e) => setNewTrayTeacher(e.target.value)}
-                  placeholder="Enseignant"
-                  className={`px-2 py-1 text-xs border rounded-md ${
-                    darkMode
-                      ? 'bg-slate-900 border-slate-700 text-white'
-                      : 'bg-white border-slate-300 text-slate-900'
-                  }`}
-                />
-                <datalist id="side-tray-teachers-list">
-                  {allTeacherNames.map((t) => (
-                    <option key={t} value={t} />
-                  ))}
-                </datalist>
+                  <input
+                    type="text"
+                    list="side-tray-subjects-list"
+                    value={newTraySubject}
+                    onChange={(e) => handleSelectTraySubject(e.target.value)}
+                    placeholder="Matière (ex: Maths)"
+                    className={`px-2 py-1 text-xs border rounded-md w-36 ${
+                      darkMode
+                        ? 'bg-slate-900 border-slate-700 text-white'
+                        : 'bg-slate-50 border-slate-300 text-slate-900'
+                    }`}
+                  />
+                  <datalist id="side-tray-subjects-list">
+                    {allDistinctSubjects.map((s) => (
+                      <option key={s} value={s} />
+                    ))}
+                  </datalist>
+
+                  <input
+                    type="text"
+                    list="side-tray-teachers-list"
+                    value={newTrayTeacher}
+                    onChange={(e) => setNewTrayTeacher(e.target.value)}
+                    placeholder="Enseignant"
+                    className={`px-2 py-1 text-xs border rounded-md w-40 ${
+                      darkMode
+                        ? 'bg-slate-900 border-slate-700 text-white'
+                        : 'bg-slate-50 border-slate-300 text-slate-900'
+                    }`}
+                  />
+                  <datalist id="side-tray-teachers-list">
+                    {allTeacherNames.map((t) => (
+                      <option key={t} value={t} />
+                    ))}
+                  </datalist>
+
+                  <div className="flex items-center gap-1">
+                    <input
+                      type="number"
+                      min={1}
+                      max={10}
+                      value={newTrayPeriods}
+                      onChange={(e) =>
+                        setNewTrayPeriods(
+                          Math.max(1, Math.min(10, Number(e.target.value) || 1))
+                        )
+                      }
+                      className={`w-12 px-1.5 py-1 text-xs border rounded-md text-center font-mono tabular-nums ${
+                        darkMode
+                          ? 'bg-slate-900 border-slate-700 text-white'
+                          : 'bg-slate-50 border-slate-300 text-slate-900'
+                      }`}
+                      title="Nombre de séances"
+                    />
+                    <span className="text-[11px] text-slate-500">séance(s)</span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!newTraySubject.trim() || !newTrayClassId) return;
+                      onAddManualUnplacedLesson({
+                        classId: newTrayClassId,
+                        subject: newTraySubject.trim(),
+                        teacher: newTrayTeacher.trim() || 'Enseignant',
+                        periodsCount: newTrayPeriods,
+                      });
+                      setShowAddToWaitingForm(false);
+                    }}
+                    className="px-3 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-md text-xs font-bold flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Ajouter</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Horizontal Strip of Waiting Cards (aSc Bottom Dock Style) */}
+              <div className="flex flex-wrap items-start gap-2 min-h-[76px] max-h-[168px] overflow-y-auto p-1.5 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 bg-white/75 dark:bg-slate-950/50">
+                {filteredSideCards.length === 0 ? (
+                  <div className="w-full py-4 flex items-center justify-center gap-2 text-xs text-slate-500 text-center">
+                    <ArrowDownToLine className="w-4 h-4 text-slate-400 shrink-0" />
+                    <span>
+                      Aucune matière en liste d'attente.{' '}
+                      <strong className="text-slate-700 dark:text-slate-300">
+                        Glissez une séance depuis le tableau ici
+                      </strong>{' '}
+                      pour la mettre en attente, puis reglisser-la vers un créneau libre.
+                    </span>
+                  </div>
+                ) : (
+                  filteredSideCards.map((card) => {
+                    const visual = getSubjectVisualStyle(card.subject);
+                    const isCardSelected = selectedSideCardId === card.id;
+                    return (
+                      <div
+                        key={card.id}
+                        draggable
+                        onDragStart={(e) => {
+                          e.dataTransfer.effectAllowed = 'move';
+                          e.dataTransfer.setData('text/plain', card.id);
+                          setSelectedSource(null);
+                          setSelectedSideCardId(card.id);
+                          setDraggedItem({
+                            type: 'side_card',
+                            cardId: card.id,
+                            classId: card.classId,
+                          });
+                          setInspectedLesson({
+                            subject: card.subject,
+                            subSubject: card.subSubject,
+                            teacher: card.teacher,
+                            subTeacher: card.subTeacher,
+                            assistantTeacher: card.assistantTeacher,
+                            className: card.className,
+                            departmentLabel: "Liste d'attente",
+                            room: card.room,
+                            source: 'waiting',
+                          });
+                        }}
+                        onDragEnd={() => {
+                          setDraggedItem(null);
+                          setDragOverTarget(null);
+                          setIsDraggingOverWaitingDock(false);
+                        }}
+                        onMouseEnter={() =>
+                          setInspectedLesson({
+                            subject: card.subject,
+                            subSubject: card.subSubject,
+                            teacher: card.teacher,
+                            subTeacher: card.subTeacher,
+                            assistantTeacher: card.assistantTeacher,
+                            className: card.className,
+                            departmentLabel: "Liste d'attente",
+                            room: card.room,
+                            source: 'waiting',
+                            statusHint: card.reason
+                              ? { tone: 'warn', text: card.reason }
+                              : {
+                                  tone: 'ok',
+                                  text: `Glissez sur la ligne ${card.className} pour placer`,
+                                },
+                          })
+                        }
+                        onClick={() => {
+                          setSelectedSource(null);
+                          setSelectedSideCardId(
+                            isCardSelected ? null : card.id
+                          );
+                        }}
+                        className={`group flex items-stretch rounded-md border overflow-hidden transition-all cursor-grab active:cursor-grabbing select-none shadow-2xs min-w-[152px] max-w-[230px] ${
+                          isCardSelected
+                            ? 'ring-2 ring-emerald-500 border-emerald-600 scale-[1.02]'
+                            : darkMode
+                            ? 'bg-slate-800 border-slate-600 hover:border-indigo-400'
+                            : 'bg-white border-slate-400/90 hover:border-indigo-500'
+                        }`}
+                      >
+                        {/* Colored aSc Subject Tile */}
+                        <div
+                          style={{
+                            backgroundColor: visual.bgHex,
+                            color: visual.textHex,
+                          }}
+                          className="px-2 py-1.5 flex flex-col justify-center items-center border-r border-black/15 min-w-[58px] max-w-[84px]"
+                        >
+                          <span className="text-[10.5px] font-extrabold leading-tight text-center line-clamp-2">
+                            {card.subject}
+                          </span>
+                        </div>
+
+                        {/* Class & Teacher Details */}
+                        <div className="px-2 py-1 flex-1 min-w-0 flex flex-col justify-center">
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="font-mono text-[10.5px] font-extrabold text-indigo-700 dark:text-indigo-300 truncate">
+                              {card.className}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (selectedSideCardId === card.id) {
+                                  setSelectedSideCardId(null);
+                                }
+                                onRemoveUnplacedCard(card.id);
+                              }}
+                              title="Supprimer cette carte"
+                              className="text-slate-400 hover:text-rose-600 p-0.5 cursor-pointer shrink-0"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                          <div className="text-[10px] font-semibold text-slate-600 dark:text-slate-300 truncate flex items-center gap-1">
+                            <GripVertical className="w-2.5 h-2.5 text-slate-400 shrink-0" />
+                            <span className="truncate">{card.teacher}</span>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
               </div>
+            </div>
+          </section>
+        )}
+      </div>
 
+      {/* =====================================================================
+          8. MODALE DE CONFIRMATION EN CAS DE CONFLIT SUR GLISSER-DÉPOSER
+             (BLOQUÉ PAR DÉFAUT — FORCÉ UNIQUEMENT SI L'UTILISATEUR INSISTE)
+         ===================================================================== */}
+      {pendingConflictDrop && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setPendingConflictDrop(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-lg rounded-2xl border shadow-2xl overflow-hidden ${
+              darkMode
+                ? 'bg-slate-900 border-rose-700 text-slate-100'
+                : 'bg-white border-rose-300 text-slate-900'
+            }`}
+          >
+            {/* Header */}
+            <div className="bg-rose-600 text-white px-5 py-3.5 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <ShieldAlert className="w-5 h-5 shrink-0" />
+                <div>
+                  <h3 className="text-sm font-extrabold leading-tight">
+                    Conflit détecté — Déplacement bloqué
+                  </h3>
+                  <p className="text-[11px] text-rose-100">
+                    Impossible de placer sans conflit sur cette période (sauf si vous insistez).
+                  </p>
+                </div>
+              </div>
               <button
                 type="button"
-                onClick={() => {
-                  if (!newTraySubject.trim() || !newTrayClassId) return;
-                  onAddManualUnplacedLesson({
-                    classId: newTrayClassId,
-                    subject: newTraySubject.trim(),
-                    teacher: newTrayTeacher.trim() || 'Enseignant',
-                    periodsCount: newTrayPeriods,
-                  });
-                }}
-                className="w-full py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-md text-xs font-bold flex items-center justify-center gap-1.5 shadow-2xs transition-colors cursor-pointer"
+                onClick={() => setPendingConflictDrop(null)}
+                className="p-1 rounded-lg hover:bg-rose-700 text-white cursor-pointer"
+                aria-label="Fermer"
               >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Ajouter à côté pour placer</span>
+                <X className="w-4 h-4" />
               </button>
             </div>
 
-            {/* Filter by class inside Side Tray */}
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <select
-                value={sideTrayFilterClassId}
-                onChange={(e) => setSideTrayFilterClassId(e.target.value)}
-                aria-label="Filtrer la réserve par classe"
-                className={`flex-1 px-2 py-1 text-xs border rounded-md ${
+            {/* Body */}
+            <div className="p-5 space-y-4">
+              {/* Attempted Action Summary */}
+              <div
+                className={`p-3 rounded-xl border text-xs space-y-1 ${
                   darkMode
-                    ? 'bg-slate-800 border-slate-700 text-slate-200'
-                    : 'bg-slate-50 border-slate-300 text-slate-800'
+                    ? 'bg-slate-800/80 border-slate-700'
+                    : 'bg-slate-50 border-slate-200'
                 }`}
               >
-                <option value="ALL">
-                  Toutes les classes ({filteredSideCards.length})
-                </option>
-                {classes.map((c) => {
-                  const cnt = unplacedLessons.filter(
-                    (u) => u.classId === c.id
-                  ).length;
-                  if (cnt === 0) return null;
-                  return (
-                    <option key={c.id} value={c.id}>
-                      {c.name} ({cnt} à côté)
-                    </option>
-                  );
-                })}
-              </select>
-
-              {unplacedLessons.length > 0 && (
-                <button
-                  type="button"
-                  onClick={onClearSideTray}
-                  title="Vider la réserve"
-                  className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              )}
-            </div>
-
-            {/* List of Unplaced / Side-Tray Subject Cards */}
-            <div className="flex-1 overflow-y-auto space-y-2 pr-1 min-h-[180px]">
-              {filteredSideCards.length === 0 ? (
-                <div className="h-44 border border-dashed border-slate-300 dark:border-slate-700 rounded-lg p-4 flex flex-col items-center justify-center text-center text-xs text-slate-500">
-                  <Inbox className="w-6 h-6 text-slate-400 mb-1.5" />
-                  <div className="font-semibold text-slate-700 dark:text-slate-300">
-                    Aucune matière en attente à côté
-                  </div>
-                  <p className="text-[11px] mt-1">
-                    Cliquez sur une séance de la grille puis sur{' '}
-                    <strong>« Mettre à côté »</strong>, ou ajoutez une matière ci-dessus.
-                  </p>
+                <div className="font-bold text-slate-500 dark:text-slate-400 uppercase text-[10px]">
+                  Placement demandé
                 </div>
-              ) : (
-                filteredSideCards.map((card) => {
-                  const visual = getSubjectVisualStyle(card.subject);
-                  const isCardSelected = selectedSideCardId === card.id;
-                  return (
-                    <div
-                      key={card.id}
-                      draggable
-                      onDragStart={() => {
-                        setSelectedSideCardId(card.id);
-                        setDraggedItem({
-                          type: 'side_card',
-                          cardId: card.id,
-                          classId: card.classId,
-                        });
-                      }}
-                      onClick={() => {
-                        setSelectedSource(null);
-                        setSelectedSideCardId(
-                          isCardSelected ? null : card.id
-                        );
-                      }}
-                      className={`p-2.5 rounded-lg border transition-all cursor-pointer select-none ${
-                        isCardSelected
-                          ? 'ring-2 ring-emerald-500 border-emerald-600 bg-emerald-50/70 dark:bg-emerald-950/40'
-                          : darkMode
-                          ? 'bg-slate-800 border-slate-700 hover:border-indigo-500'
-                          : 'bg-white border-slate-200 hover:border-indigo-400'
+                <div className="text-sm font-extrabold flex flex-wrap items-center gap-2">
+                  <span
+                    style={{
+                      backgroundColor: getSubjectVisualStyle(
+                        pendingConflictDrop.subject
+                      ).bgHex,
+                      color: getSubjectVisualStyle(pendingConflictDrop.subject)
+                        .textHex,
+                    }}
+                    className="px-2 py-0.5 rounded text-xs border border-black/10"
+                  >
+                    {pendingConflictDrop.subject}
+                  </span>
+                  <span>({pendingConflictDrop.teacher})</span>
+                  <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
+                  <span className="text-indigo-700 dark:text-indigo-300">
+                    {pendingConflictDrop.className} ·{' '}
+                    {pendingConflictDrop.targetSlotKey.replace('_', ' P')}
+                  </span>
+                </div>
+                {pendingConflictDrop.displacedSlot && (
+                  <div className="text-[11px] text-slate-600 dark:text-slate-300 pt-0.5">
+                    Créneau occupé par :{' '}
+                    <strong>
+                      {pendingConflictDrop.displacedSlot.subject} (
+                      {pendingConflictDrop.displacedSlot.teacher})
+                    </strong>
+                  </div>
+                )}
+              </div>
+
+              {/* Exact Conflict Reasons */}
+              <div className="space-y-1.5">
+                <div className="text-xs font-extrabold text-rose-700 dark:text-rose-400 flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4" />
+                  <span>
+                    Raison(s) du blocage ({pendingConflictDrop.reasons.length}) :
+                  </span>
+                </div>
+                <ul className="space-y-1.5 max-h-44 overflow-y-auto">
+                  {pendingConflictDrop.reasons.map((reason, idx) => (
+                    <li
+                      key={idx}
+                      className={`text-xs font-medium px-3 py-2 rounded-lg border flex items-start gap-2 ${
+                        darkMode
+                          ? 'bg-rose-950/50 border-rose-800 text-rose-200'
+                          : 'bg-rose-50 border-rose-200 text-rose-900'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span
-                            style={{
-                              backgroundColor: visual.bgHex,
-                              color: visual.textHex,
-                            }}
-                            className="px-2 py-0.5 rounded text-[11px] font-extrabold truncate border border-black/10"
-                          >
-                            {card.subject}
-                          </span>
-                          <span className="font-mono text-xs font-extrabold text-indigo-700 dark:text-indigo-300">
-                            {card.className}
-                          </span>
-                        </div>
+                      <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
+                      <span>{reason}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
 
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (selectedSideCardId === card.id) {
-                              setSelectedSideCardId(null);
-                            }
-                            onRemoveUnplacedCard(card.id);
-                          }}
-                          title="Supprimer cette carte"
-                          className="text-slate-400 hover:text-rose-600 p-0.5 cursor-pointer"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+              {/* Action Buttons */}
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setPendingConflictDrop(null)}
+                  className={`px-3.5 py-2 rounded-lg text-xs font-bold border cursor-pointer ${
+                    darkMode
+                      ? 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+                      : 'bg-slate-100 border-slate-300 text-slate-800 hover:bg-slate-200'
+                  }`}
+                >
+                  Annuler
+                </button>
 
-                      <div className="mt-1 flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-300">
-                        <span className="truncate">
-                          Prof : <strong>{card.teacher}</strong>
-                        </span>
-                        <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
-                          {isCardSelected
-                            ? '✓ Cliquer case verte'
-                            : 'Cliquer pour placer'}
-                        </span>
-                      </div>
+                {pendingConflictDrop.mode === 'grid_switch' &&
+                  pendingConflictDrop.fromSlotKey && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onMoveSlotToSideTray(
+                          pendingConflictDrop.classId,
+                          pendingConflictDrop.fromSlotKey!
+                        );
+                        setShowSideTray(true);
+                        setSelectedSource(null);
+                        setPendingConflictDrop(null);
+                      }}
+                      className="px-3.5 py-2 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <ArrowDownToLine className="w-3.5 h-3.5" />
+                      <span>Mettre en liste d'attente</span>
+                    </button>
+                  )}
 
-                      {card.reason && (
-                        <div className="mt-1 text-[10px] text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/60 px-1.5 py-0.5 rounded">
-                          {card.reason}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })
-              )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (
+                      pendingConflictDrop.mode === 'grid_switch' &&
+                      pendingConflictDrop.fromSlotKey
+                    ) {
+                      onSwitchSlots(
+                        pendingConflictDrop.classId,
+                        pendingConflictDrop.fromSlotKey,
+                        pendingConflictDrop.targetSlotKey,
+                        true
+                      );
+                      setSelectedSource(null);
+                    } else if (
+                      pendingConflictDrop.mode === 'side_card_place' &&
+                      pendingConflictDrop.cardId
+                    ) {
+                      onPlaceCardFromSideTray(
+                        pendingConflictDrop.cardId,
+                        pendingConflictDrop.classId,
+                        pendingConflictDrop.targetSlotKey,
+                        true,
+                        true
+                      );
+                      setSelectedSideCardId(null);
+                    }
+                    setPendingConflictDrop(null);
+                  }}
+                  className="px-3.5 py-2 rounded-lg text-xs font-extrabold bg-rose-600 hover:bg-rose-700 text-white shadow-xs flex items-center gap-1.5 cursor-pointer"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span>Ignorer le conflit et forcer</span>
+                </button>
+              </div>
             </div>
-          </aside>
-        )}
-      </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

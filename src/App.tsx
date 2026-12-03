@@ -1339,12 +1339,13 @@ export default function App() {
   const handleSwitchSlotsInAnyClass = async (
     classId: string,
     fromKey: string,
-    toKey: string
+    toKey: string,
+    forceIgnoreConflict = false
   ) => {
     const targetCls = classes.find((c) => c.id === classId);
     if (!targetCls) return;
     const locked = new Set(lockedSlotsByClass[classId] || []);
-    if (locked.has(fromKey) || locked.has(toKey)) {
+    if (!forceIgnoreConflict && (locked.has(fromKey) || locked.has(toKey))) {
       await triggerRealtimeNotification(
         'Switch refusé (Séance verrouillée)',
         `Le créneau ${fromKey} ou ${toKey} est verrouillé en ${targetCls.name}.`,
@@ -1372,17 +1373,19 @@ export default function App() {
 
     await saveClassToStore({ ...targetCls, slots: nextSlots }, [fromKey, toKey]);
     appendAuditLog(
-      `Switch Intelligent (${targetCls.name})`,
+      `Switch ${forceIgnoreConflict ? 'Forcé ' : 'Intelligent '}(${targetCls.name})`,
       `Permutation ${fromKey} (${slotA?.subject || 'Libre'}) ↔ ${toKey} (${
         slotB?.subject || 'Libre'
-      })`
+      })${forceIgnoreConflict ? ' [Conflit ignoré manuellement]' : ''}`
     );
     await triggerRealtimeNotification(
-      `Switch Intelligent : ${targetCls.name}`,
+      `${forceIgnoreConflict ? 'Déplacement forcé' : 'Switch Intelligent'} : ${targetCls.name}`,
       `${slotA?.subject || 'Libre'} (${fromKey.replace(
         '_',
         ' P'
-      )}) ↔ ${slotB?.subject || 'Libre'} (${toKey.replace('_', ' P')}).`,
+      )}) ↔ ${slotB?.subject || 'Libre'} (${toKey.replace('_', ' P')})${
+        forceIgnoreConflict ? ' (conflit ignoré)' : ''
+      }.`,
       'schedule_updated',
       slotA?.teacher || slotB?.teacher || 'all'
     );
@@ -2948,7 +2951,8 @@ export default function App() {
     cardId: string,
     targetClassId: string,
     targetSlotKey: string,
-    allowSwapToTray = true
+    allowSwapToTray = true,
+    forceIgnoreConflict = false
   ) => {
     const card = unplacedLessons.find((c) => c.id === cardId);
     const cls = classes.find((c) => c.id === targetClassId);
@@ -2991,8 +2995,10 @@ export default function App() {
 
     await saveClassToStore({ ...cls, slots: nextSlots }, [targetSlotKey]);
     appendAuditLog(
-      `Placement manuel depuis la réserve (${cls.name})`,
-      `${card.subject} (${card.teacher}) placée sur ${targetSlotKey.replace('_', ' P')}.`
+      `Placement ${forceIgnoreConflict ? 'forcé ' : 'manuel '}depuis la liste d'attente (${cls.name})`,
+      `${card.subject} (${card.teacher}) placée sur ${targetSlotKey.replace('_', ' P')}${
+        forceIgnoreConflict ? ' [Conflit ignoré manuellement]' : ''
+      }.`
     );
   };
 
@@ -4177,7 +4183,13 @@ export default function App() {
       {/* =====================================================================
           MAIN WORKSPACE CONTENT
          ===================================================================== */}
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-4">
+      <main
+        className={`flex-1 w-full mx-auto ${
+          activeTab === 'editor' && editorSubMode === 'ensemble'
+            ? 'max-w-none px-2 sm:px-3 py-2.5'
+            : 'max-w-[1440px] px-4 sm:px-6 py-4'
+        }`}
+      >
         {/* ===================================================================
             MODULE 1: ÉDITEUR VISUEL INTERACTIF & VUE ENSEMBLE (TOUTES LES CLASSES)
            =================================================================== */}
